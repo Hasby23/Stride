@@ -32,6 +32,30 @@ class SurfaceFlingerParserTest {
     }
 
     @Test
+    fun parseFocusedPackage_ignoresNotificationShadeAndSystemUiFocus() {
+        val shadeDump = """
+            mCurrentFocus=Window{a1b2c3d u0 NotificationShade}
+            mFocusedApp=ActivityRecord{9f8e7d6 u0 com.miHoYo.GenshinImpact/com.miHoYo.GetMobileInfo.MainActivity t12}
+        """.trimIndent()
+
+        assertEquals("com.miHoYo.GenshinImpact", SurfaceFlingerParser.parseFocusedPackage(shadeDump))
+
+        val systemUiDump = """
+            mCurrentFocus=Window{a1b2c3d u0 com.android.systemui/com.android.systemui.shade.NotificationShadeWindowView}
+            mFocusedApp=ActivityRecord{9f8e7d6 u0 com.kurogame.wutheringwaves/.MainActivity t18}
+        """.trimIndent()
+
+        assertEquals("com.kurogame.wutheringwaves", SurfaceFlingerParser.parseFocusedPackage(systemUiDump))
+
+        val lockScreenOnlyDump = """
+            mCurrentFocus=Window{a1b2c3d u0 NotificationShade}
+            mFocusedApp=null
+        """.trimIndent()
+
+        assertNull(SurfaceFlingerParser.parseFocusedPackage(lockScreenOnlyDump))
+    }
+
+    @Test
     fun parseBestLayerStats_prefersLayerWithHighestTotalFrames() {
         val rawDump = """
             layerName = Splash Screen com.example.game#0
@@ -91,6 +115,17 @@ class SurfaceFlingerParserTest {
         )
 
         assertEquals(58.0, fps ?: 0.0, 0.001)
+
+        // When pinned to a specific app (allowGlobalFallback = false), missing layer must NOT
+        // fall back to global legacy display frames.
+        assertNull(
+            SurfaceFlingerParser.parseFps(
+                rawOutput = rawDump,
+                targetLayerQuery = "com.miHoYo.GenshinImpact",
+                elapsedWindowMillis = 1_000L,
+                allowGlobalFallback = false,
+            ),
+        )
     }
 
     @Test
@@ -186,6 +221,22 @@ class SurfaceFlingerParserTest {
             ),
             candidates,
         )
+    }
+
+    @Test
+    fun selectCandidateLayersFromNodes_ignoresDetachedOffscreenParentZeroLayers() {
+        val rawList = """
+            RequestedLayerState{VRI-com.game.minimized/com.game.minimized.MainActivity#500 parentId=0}
+            RequestedLayerState{SurfaceView[com.game.minimized/com.game.minimized.MainActivity](BLAST)#501 parentId=0}
+        """.trimIndent()
+
+        val nodes = SurfaceFlingerParser.parseLayerNodes(rawList)
+        val candidates = SurfaceFlingerParser.selectCandidateLayersFromNodes(
+            allNodes = nodes,
+            targetPackage = "com.game.minimized",
+        )
+
+        assertEquals(emptyList<String>(), candidates)
     }
 
     @Test
@@ -295,5 +346,43 @@ class SurfaceFlingerParserTest {
             nowPollMonoNs = staticResult.nextState.lastPollMonoNs + 1_000_000_000L,
         )
         assertEquals(24, burstResult?.fps?.roundToInt())
+    }
+
+    @Test
+    fun computeLatencyFps_doesNotInflate60FpsGameWhenPreviousPollWasSlowOnResume() {
+        // Reproduces returning to a 60 FPS-locked game on a 120 Hz screen when poll 1 finishes
+        // 350ms after its last frame, leaving only a 650ms pollDeltaNs while 57 frames span 950ms.
+        val refreshPeriod120HzNs = 8_333_333L
+        val framePeriod60FpsNs = 16_666_667L
+        val baseNs = 50_000_000_000_000L
+        val frames = (0..60).map { i -> baseNs + i * framePeriod60FpsNs }
+
+        val prevState = LayerLatencyState(
+            lastPresentNs = frames[3], // t = 50ms
+            lastPollMonoNs = frames[3] + 350_000_000L, // poll 1 finished 350ms late
+            wasActive = true,
+        )
+
+        // Poll 2 arrives 650ms after poll 1 finished, capturing 57 frames spanning 950ms -> exact 60 FPS (NOT 88/74 FPS).
+        val result = SurfaceFlingerParser.computeLatencyFps(
+            data = SurfaceFlingerLatencyData(refreshPeriod120HzNs, frames),
+            previousState = prevState,
+            nowPollMonoNs = prevState.lastPollMonoNs + 650_000_000L,
+        )
+
+        assertEquals(60, result?.fps?.roundToInt())
+    }
+
+    @Test
+    fun isPrimaryContentLayer_distinguishesGameVideoLayersFromWindowUiLayers() {
+        assertEquals(true, SurfaceFlingerParser.isPrimaryContentLayer("[BBQ] TTPS-Player-5#121299#121300"))
+        assertEquals(
+            true,
+            SurfaceFlingerParser.isPrimaryContentLayer("24a581 SurfaceView[com.game/MainActivity](BLAST)#2608"),
+        )
+        assertEquals(
+            false,
+            SurfaceFlingerParser.isPrimaryContentLayer("VRI-com.game/com.game.MainActivity#2600"),
+        )
     }
 }

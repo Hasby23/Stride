@@ -32,6 +32,7 @@ import com.example.devicemonitorv2.data.source.SurfaceComposerDataSource
 import com.example.devicemonitorv2.data.source.SurfaceFlingerParser
 import com.example.devicemonitorv2.domain.model.BatteryTelemetry
 import com.example.devicemonitorv2.domain.model.FpsSource
+import com.example.devicemonitorv2.domain.model.RecordingSessionDetail
 import com.example.devicemonitorv2.domain.model.TelemetryAlert
 import com.example.devicemonitorv2.domain.model.TelemetrySample
 import com.example.devicemonitorv2.domain.model.TelemetrySnapshot
@@ -107,6 +108,7 @@ class MonitoringService : Service() {
             telemetryRepository = telemetryRepository,
             settingsRepository = settingsRepository,
             onToggleRecording = ::toggleRecording,
+            onTogglePin = ::togglePinCurrentApp,
             onLockOverlay = { setOverlayLocked(true) },
             onCloseOverlay = { stopOverlay(fromAutoRecord = false) },
         )
@@ -120,18 +122,21 @@ class MonitoringService : Service() {
         val startedViaForegroundApi =
             intent?.getBooleanExtra(EXTRA_PROMOTED_FOREGROUND, false) == true
         if (startedViaForegroundApi && !isInForeground) {
+            val controls = telemetryRepository.controlState.value
             val currentSettings = settingsRepository.settings.value
             promoteToForeground(
                 buildNotification(
-                    isOverlayActive = telemetryRepository.controlState.value.isOverlayActive,
-                    isOverlayLocked = telemetryRepository.controlState.value.isOverlayLocked,
-                    isRecording = telemetryRepository.controlState.value.isRecording,
+                    isOverlayActive = controls.isOverlayActive,
+                    isOverlayLocked = controls.isOverlayLocked,
+                    isRecording = controls.isRecording,
                     isFinalizing = sessionRecorder.hasPendingFinalization(),
                     autoRecordWatchedCount = if (currentSettings.isAutoRecordArmed) {
                         currentSettings.autoRecordPackages.size
                     } else {
                         0
                     },
+                    pinnedPackage = controls.pinnedPackage,
+                    isPinnedTargetOnScreen = telemetryRepository.liveTelemetry.value.isPinnedTargetOnScreen,
                 ),
             )
         }
@@ -162,6 +167,9 @@ class MonitoringService : Service() {
             }
             ACTION_STOP_RECORDING -> stopRecording(fromAutoRecord = false)
             ACTION_TOGGLE_RECORDING -> toggleRecording()
+            ACTION_PIN_APP -> setPinnedPackage(intent.getStringExtra(EXTRA_PACKAGE_NAME))
+            ACTION_UNPIN_APP -> setPinnedPackage(null)
+            ACTION_TOGGLE_PIN_CURRENT -> togglePinCurrentApp()
             ACTION_SYNC_AUTOMATION -> syncAutomationState(startId)
             ACTION_STOP_ALL -> stopAllAndSelf(startId)
             ACTION_STOP_IF_IDLE -> stopIfIdle(startId)
@@ -257,19 +265,34 @@ class MonitoringService : Service() {
             while (isActive) {
                 val loopStartMs = SystemClock.elapsedRealtime()
                 val settings = settingsRepository.settings.value
-                val snapshot = captureTelemetrySnapshot()
+                val previousPinnedVisible = telemetryRepository.liveTelemetry.value.isPinnedTargetOnScreen
+                val captured = captureTelemetrySnapshot()
+                val snapshot = captured.snapshot
                 telemetryRepository.publishTelemetry(snapshot)
 
-                handleSmartAutomation(snapshot = snapshot, settings = settings, nowElapsedMs = loopStartMs)
+                if (telemetryRepository.controlState.value.pinnedPackage != null &&
+                    previousPinnedVisible != snapshot.isPinnedTargetOnScreen
+                ) {
+                    updateForegroundState()
+                }
+
+                handleSmartAutomation(captured = captured, settings = settings, nowElapsedMs = loopStartMs)
 
                 if (telemetryRepository.controlState.value.isRecording) {
+                    val pinned = telemetryRepository.controlState.value.pinnedPackage
+                    val sampleApp = when {
+                        pinned != null && !snapshot.isPinnedTargetOnScreen ->
+                            RecordingSessionDetail.IN_BACKGROUND_APP
+                        pinned != null -> pinned
+                        else -> snapshot.foregroundApp ?: LOCAL_APP_LABEL
+                    }
                     sessionRecorder.recordSample(
                         TelemetrySample(
                             timestampMillis = snapshot.timestampMillis,
                             fps = snapshot.fps,
                             batteryPercent = snapshot.batteryPercent,
                             batteryTempCelsius = snapshot.batteryTempCelsius,
-                            foregroundApp = snapshot.foregroundApp ?: LOCAL_APP_LABEL,
+                            foregroundApp = sampleApp,
                             frameTimeMs = snapshot.frameTimeMs,
                             onePercentLowFps = snapshot.onePercentLowFps,
                             powerWatts = snapshot.powerWatts,
@@ -288,10 +311,11 @@ class MonitoringService : Service() {
     }
 
     private fun handleSmartAutomation(
-        snapshot: TelemetrySnapshot,
+        captured: CapturedTelemetry,
         settings: com.example.devicemonitorv2.domain.model.UserSettings,
         nowElapsedMs: Long,
     ) {
+        val snapshot = captured.snapshot
         val alertResult = alertEvaluator.evaluate(
             snapshot = snapshot,
             settings = settings,
@@ -303,9 +327,22 @@ class MonitoringService : Service() {
         }
 
         val controls = telemetryRepository.controlState.value
+        val activeAutoPackage = autoRecordController.activeWatchedPackage
+        // Keep an active auto-record session alive when a floating window or notification shade
+        // takes focus while the watched game's SurfaceFlinger layers are still rendering on screen.
+        val foregroundForAutoRecord = if (
+            activeAutoPackage != null &&
+            controls.pinnedPackage == null &&
+            captured.isEffectiveTargetOnScreen
+        ) {
+            activeAutoPackage
+        } else {
+            captured.detectedFocusedApp
+        }
+
         when (
             val command = autoRecordController.evaluate(
-                foregroundPackage = snapshot.foregroundApp,
+                foregroundPackage = foregroundForAutoRecord,
                 settings = settings,
                 isCurrentlyRecording = controls.isRecording,
                 isOverlayCurrentlyActive = controls.isOverlayActive,
@@ -354,7 +391,13 @@ class MonitoringService : Service() {
         }
     }
 
-    private suspend fun captureTelemetrySnapshot(): TelemetrySnapshot {
+    private data class CapturedTelemetry(
+        val snapshot: TelemetrySnapshot,
+        val detectedFocusedApp: String?,
+        val isEffectiveTargetOnScreen: Boolean,
+    )
+
+    private suspend fun captureTelemetrySnapshot(): CapturedTelemetry {
         val battery = batteryDataSource.readBatteryTelemetry()
         val shizukuReady = shizukuDataSource.checkConnection()
 
@@ -369,15 +412,20 @@ class MonitoringService : Service() {
 
     private suspend fun captureShizukuTelemetry(
         battery: BatteryTelemetry,
-    ): TelemetrySnapshot {
+    ): CapturedTelemetry {
+        val manualPinned = telemetryRepository.controlState.value.pinnedPackage
+        val activeAutoPkg = autoRecordController.activeWatchedPackage
+        val effectiveTarget = manualPinned ?: activeAutoPkg
+
         val reading = withTimeoutOrNull(SHIZUKU_TIMEOUT_MS.milliseconds) {
-            surfaceComposerDataSource.sampleTelemetry()
+            surfaceComposerDataSource.sampleTelemetry(pinnedPackage = effectiveTarget)
         }
 
         if (reading != null) {
             consecutiveShizukuFailures = 0
             stopChoreographer()
-            return TelemetrySnapshot(
+            val isManualPinnedOnScreen = if (manualPinned != null) reading.isTargetOnScreen else true
+            val snapshot = TelemetrySnapshot(
                 timestampMillis = System.currentTimeMillis(),
                 fps = reading.fps.coerceAtLeast(0),
                 frameTimeMs = reading.frameTimeMs,
@@ -388,8 +436,14 @@ class MonitoringService : Service() {
                 powerWatts = battery.powerWatts,
                 batteryCurrentMa = battery.currentMilliamps,
                 isCharging = battery.isCharging,
-                foregroundApp = reading.foregroundApp,
+                foregroundApp = manualPinned ?: reading.foregroundApp,
+                isPinnedTargetOnScreen = isManualPinnedOnScreen,
                 fpsSource = reading.source,
+            )
+            return CapturedTelemetry(
+                snapshot = snapshot,
+                detectedFocusedApp = reading.detectedFocusedApp,
+                isEffectiveTargetOnScreen = reading.isTargetOnScreen,
             )
         }
 
@@ -401,7 +455,7 @@ class MonitoringService : Service() {
         }
 
         val lastSnapshot = telemetryRepository.liveTelemetry.value
-        return TelemetrySnapshot(
+        val snapshot = TelemetrySnapshot(
             timestampMillis = System.currentTimeMillis(),
             fps = lastSnapshot.fps.coerceAtLeast(0),
             frameTimeMs = lastSnapshot.frameTimeMs,
@@ -412,17 +466,23 @@ class MonitoringService : Service() {
             powerWatts = battery.powerWatts,
             batteryCurrentMa = battery.currentMilliamps,
             isCharging = battery.isCharging,
-            foregroundApp = lastSnapshot.foregroundApp,
+            foregroundApp = manualPinned ?: lastSnapshot.foregroundApp,
+            isPinnedTargetOnScreen = if (manualPinned != null) lastSnapshot.isPinnedTargetOnScreen else true,
             fpsSource = lastSnapshot.fpsSource,
+        )
+        return CapturedTelemetry(
+            snapshot = snapshot,
+            detectedFocusedApp = lastSnapshot.foregroundApp,
+            isEffectiveTargetOnScreen = lastSnapshot.isPinnedTargetOnScreen,
         )
     }
 
     private fun captureChoreographerSnapshot(
         battery: BatteryTelemetry,
-    ): TelemetrySnapshot {
+    ): CapturedTelemetry {
         startChoreographerIfNeeded()
         val (fps, timing) = consumeChoreographerMetrics()
-        return TelemetrySnapshot(
+        val snapshot = TelemetrySnapshot(
             timestampMillis = System.currentTimeMillis(),
             fps = fps,
             frameTimeMs = timing.avgFrameTimeMs,
@@ -434,7 +494,13 @@ class MonitoringService : Service() {
             batteryCurrentMa = battery.currentMilliamps,
             isCharging = battery.isCharging,
             foregroundApp = null,
+            isPinnedTargetOnScreen = true,
             fpsSource = FpsSource.CHOREOGRAPHER,
+        )
+        return CapturedTelemetry(
+            snapshot = snapshot,
+            detectedFocusedApp = null,
+            isEffectiveTargetOnScreen = true,
         )
     }
 
@@ -518,6 +584,26 @@ class MonitoringService : Service() {
         requestTileUpdates(this)
     }
 
+    private fun setPinnedPackage(targetPackage: String?) {
+        val normalized = targetPackage?.trim()?.takeIf { it.isNotEmpty() && it != packageName }
+        telemetryRepository.setPinnedPackage(normalized)
+        updateForegroundState()
+    }
+
+    private fun togglePinCurrentApp() {
+        val currentlyPinned = telemetryRepository.controlState.value.pinnedPackage
+        if (currentlyPinned != null) {
+            setPinnedPackage(null)
+        } else {
+            val currentApp = telemetryRepository.liveTelemetry.value.foregroundApp
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it != packageName }
+            if (currentApp != null) {
+                setPinnedPackage(currentApp)
+            }
+        }
+    }
+
     private fun toggleRecording() {
         if (telemetryRepository.controlState.value.isRecording) {
             stopRecording(fromAutoRecord = false)
@@ -575,6 +661,7 @@ class MonitoringService : Service() {
         cancelAlertNotification()
         telemetryRepository.setOverlayActive(false)
         telemetryRepository.setRecordingState(recording = false)
+        telemetryRepository.setPinnedPackage(null)
         requestTileUpdates(this)
 
         val finalizeJob = sessionRecorder.stopRecording()
@@ -623,6 +710,8 @@ class MonitoringService : Service() {
                 isRecording = controls.isRecording,
                 isFinalizing = isFinalizing,
                 autoRecordWatchedCount = if (isAutoArmed) currentSettings.autoRecordPackages.size else 0,
+                pinnedPackage = controls.pinnedPackage,
+                isPinnedTargetOnScreen = telemetryRepository.liveTelemetry.value.isPinnedTargetOnScreen,
             )
             if (!isInForeground) {
                 promoteToForeground(notification)
@@ -707,8 +796,19 @@ class MonitoringService : Service() {
         isRecording: Boolean,
         isFinalizing: Boolean,
         autoRecordWatchedCount: Int = 0,
+        pinnedPackage: String? = null,
+        isPinnedTargetOnScreen: Boolean = true,
     ): Notification {
+        val pinnedLabel = pinnedPackage?.let { TelemetryFormatters.formatAppLabel(it) }
         val statusText = when {
+            pinnedLabel != null && !isPinnedTargetOnScreen && isRecording ->
+                "Recording $pinnedLabel (in background)"
+            pinnedLabel != null && !isPinnedTargetOnScreen ->
+                "Pinned to $pinnedLabel (in background)"
+            pinnedLabel != null && isRecording ->
+                "Recording $pinnedLabel (pinned)"
+            pinnedLabel != null && isOverlayActive ->
+                "Pinned to $pinnedLabel"
             isOverlayActive && isOverlayLocked && isRecording ->
                 "Recording & HUD locked (touch-through)"
             isOverlayActive && isRecording ->
@@ -801,11 +901,15 @@ class MonitoringService : Service() {
         const val ACTION_START_RECORDING = "com.example.devicemonitorv2.action.START_RECORDING"
         const val ACTION_STOP_RECORDING = "com.example.devicemonitorv2.action.STOP_RECORDING"
         const val ACTION_TOGGLE_RECORDING = "com.example.devicemonitorv2.action.TOGGLE_RECORDING"
+        const val ACTION_PIN_APP = "com.example.devicemonitorv2.action.PIN_APP"
+        const val ACTION_UNPIN_APP = "com.example.devicemonitorv2.action.UNPIN_APP"
+        const val ACTION_TOGGLE_PIN_CURRENT = "com.example.devicemonitorv2.action.TOGGLE_PIN_CURRENT"
         const val ACTION_SYNC_AUTOMATION = "com.example.devicemonitorv2.action.SYNC_AUTOMATION"
         const val ACTION_STOP_ALL = "com.example.devicemonitorv2.action.STOP_ALL"
         const val ACTION_STOP_IF_IDLE = "com.example.devicemonitorv2.action.STOP_IF_IDLE"
         const val ACTION_REQUEST_SHIZUKU_PERMISSION = "com.example.devicemonitorv2.action.REQUEST_SHIZUKU"
 
+        const val EXTRA_PACKAGE_NAME = "extra_package_name"
         private const val EXTRA_PROMOTED_FOREGROUND = "extra_promoted_foreground"
         private const val CHANNEL_ID = "device_monitor_active"
         private const val ALERTS_CHANNEL_ID = "device_monitor_alerts"
@@ -835,6 +939,23 @@ class MonitoringService : Service() {
                 )
             } catch (_: Throwable) {
                 // Ignore if tile host is unavailable on this device/OS state.
+            }
+        }
+
+        fun pinApp(context: Context, packageName: String?) {
+            val trimmed = packageName?.trim()?.takeIf { it.isNotEmpty() }
+            val intent = Intent(context, MonitoringService::class.java).apply {
+                if (trimmed != null) {
+                    action = ACTION_PIN_APP
+                    putExtra(EXTRA_PACKAGE_NAME, trimmed)
+                } else {
+                    action = ACTION_UNPIN_APP
+                }
+            }
+            try {
+                context.startService(intent)
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "Unable to start MonitoringService for pin update", e)
             }
         }
 

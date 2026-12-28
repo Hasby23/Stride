@@ -21,14 +21,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.AlertDialog
@@ -310,14 +313,34 @@ private fun SessionDetailContent(
 ) {
     var selectedMetric by rememberSaveable { mutableStateOf(ChartMetric.FPS) }
     var overlayMetric by rememberSaveable { mutableStateOf<ChartMetric?>(null) }
+    var selectedAppFilter by rememberSaveable { mutableStateOf<String?>(null) }
+    var isolateSelectedApp by rememberSaveable { mutableStateOf(false) }
     var scrubFraction by remember { mutableStateOf<Float?>(null) }
+
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
     val telemetryColors = LocalTelemetryColors.current
 
+    val filteredAppData = remember(content, selectedAppFilter) {
+        selectedAppFilter?.let { app ->
+            SessionDetailViewModel.buildFilteredAppChartData(content, app)
+        }
+    }
+
+    val activeOverlaySeriesProvider: (ChartMetric) -> ChartSeriesData = { metric ->
+        if (filteredAppData != null && isolateSelectedApp) {
+            filteredSeriesFor(filteredAppData, metric)
+        } else {
+            seriesFor(content, metric)
+        }
+    }
+
     val effectiveOverlay = overlayMetric?.takeIf {
-        it != selectedMetric && seriesFor(content, it).points.size >= 2
+        it != selectedMetric && activeOverlaySeriesProvider(it).points.size >= 2
     }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -327,6 +350,8 @@ private fun SessionDetailContent(
                 content = content,
                 selectedMetric = selectedMetric,
                 overlayMetric = effectiveOverlay,
+                filteredAppData = filteredAppData,
+                isolateSelectedApp = isolateSelectedApp,
                 scrubFraction = scrubFraction,
                 telemetryColors = telemetryColors,
                 onSelectMetric = { metric ->
@@ -336,6 +361,14 @@ private fun SessionDetailContent(
                     }
                 },
                 onSelectOverlay = { metric -> overlayMetric = metric },
+                onToggleIsolateApp = { isolate ->
+                    isolateSelectedApp = isolate
+                    scrubFraction = null
+                },
+                onClearAppFilter = {
+                    selectedAppFilter = null
+                    scrubFraction = null
+                },
                 onScrubFractionChange = { scrubFraction = it },
             )
         }
@@ -349,11 +382,23 @@ private fun SessionDetailContent(
 
         if (content.appBreakdown.isNotEmpty()) {
             item(key = "apps_header", contentType = "apps_header") {
-                Text(
-                    text = "Foreground Apps (${content.appBreakdown.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(top = 4.dp),
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Foreground Apps (${content.appBreakdown.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = "Tap to inspect on chart",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
             items(
@@ -361,7 +406,22 @@ private fun SessionDetailContent(
                 key = { it.appName },
                 contentType = { "app_usage_row" },
             ) { stat ->
-                AppUsageRowCard(stat = stat)
+                val isSelected = selectedAppFilter == stat.appName
+                AppUsageRowCard(
+                    stat = stat,
+                    isSelected = isSelected,
+                    onClick = {
+                        scrubFraction = null
+                        if (isSelected) {
+                            selectedAppFilter = null
+                        } else {
+                            selectedAppFilter = stat.appName
+                            coroutineScope.launch {
+                                listState.animateScrollToItem(0)
+                            }
+                        }
+                    },
+                )
             }
         }
     }
@@ -373,6 +433,14 @@ private fun seriesFor(content: SessionDetailUiState.Content, metric: ChartMetric
         ChartMetric.POWER -> content.powerSeries
         ChartMetric.TEMPERATURE -> content.temperatureSeries
         ChartMetric.BATTERY -> content.batterySeries
+    }
+
+private fun filteredSeriesFor(filtered: FilteredAppChartData, metric: ChartMetric): ChartSeriesData =
+    when (metric) {
+        ChartMetric.FPS -> filtered.fpsSeries
+        ChartMetric.POWER -> filtered.powerSeries
+        ChartMetric.TEMPERATURE -> filtered.temperatureSeries
+        ChartMetric.BATTERY -> filtered.batterySeries
     }
 
 private fun colorFor(telemetryColors: TelemetryColors, metric: ChartMetric): Color =
@@ -399,31 +467,69 @@ private fun TelemetryChartCard(
     content: SessionDetailUiState.Content,
     selectedMetric: ChartMetric,
     overlayMetric: ChartMetric?,
+    filteredAppData: FilteredAppChartData?,
+    isolateSelectedApp: Boolean,
     scrubFraction: Float?,
     telemetryColors: TelemetryColors,
     onSelectMetric: (ChartMetric) -> Unit,
     onSelectOverlay: (ChartMetric?) -> Unit,
+    onToggleIsolateApp: (Boolean) -> Unit,
+    onClearAppFilter: () -> Unit,
     onScrubFractionChange: (Float?) -> Unit,
 ) {
-    val series = seriesFor(content, selectedMetric)
+    val isIsolated = filteredAppData != null && isolateSelectedApp
+    val plotSeries = if (isIsolated) {
+        filteredSeriesFor(filteredAppData, selectedMetric)
+    } else {
+        seriesFor(content, selectedMetric)
+    }
+    val statsSeries = if (filteredAppData != null) {
+        filteredSeriesFor(filteredAppData, selectedMetric)
+    } else {
+        seriesFor(content, selectedMetric)
+    }
+    val statsOnePercentLow = if (filteredAppData != null) {
+        filteredAppData.onePercentLowFps
+    } else {
+        content.summary.onePercentLowFps
+    }
+
     val chartColor = colorFor(telemetryColors, selectedMetric)
-    val secondarySeries = overlayMetric?.let { seriesFor(content, it) }
+    val secondarySeries = overlayMetric?.let { metric ->
+        if (isIsolated) {
+            filteredSeriesFor(filteredAppData, metric)
+        } else {
+            seriesFor(content, metric)
+        }
+    }
     val secondaryColor = overlayMetric?.let { colorFor(telemetryColors, it) } ?: Color.Unspecified
 
-    val availableOverlays = remember(content, selectedMetric) {
+    val availableOverlays = remember(content, filteredAppData, isolateSelectedApp, selectedMetric) {
         ChartMetric.entries.filter { candidate ->
-            candidate != selectedMetric && seriesFor(content, candidate).points.size >= 2
+            val candidateSeries = if (filteredAppData != null && isolateSelectedApp) {
+                filteredSeriesFor(filteredAppData, candidate)
+            } else {
+                seriesFor(content, candidate)
+            }
+            candidate != selectedMetric && candidateSeries.points.size >= 2
         }
     }
 
-    val inspectedSample = remember(content.samples, content.summary, scrubFraction) {
+    val inspectedSample = remember(content.samples, content.summary, filteredAppData, isIsolated, scrubFraction) {
         scrubFraction?.let { frac ->
-            SessionDetailViewModel.findSampleAtFraction(
-                samples = content.samples,
-                startedAtMillis = content.summary.startedAtMillis,
-                durationMillis = content.summary.durationMillis,
-                fraction = frac,
-            )
+            if (isIsolated) {
+                SessionDetailViewModel.findSampleAtIndexFraction(
+                    samples = filteredAppData.samples,
+                    fraction = frac,
+                )
+            } else {
+                SessionDetailViewModel.findSampleAtFraction(
+                    samples = content.samples,
+                    startedAtMillis = content.summary.startedAtMillis,
+                    durationMillis = content.summary.durationMillis,
+                    fraction = frac,
+                )
+            }
         }
     }
 
@@ -457,7 +563,7 @@ private fun TelemetryChartCard(
                 }
             }
 
-            if (availableOverlays.isNotEmpty() && series.points.size >= 2) {
+            if (availableOverlays.isNotEmpty() && plotSeries.points.size >= 2) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -497,6 +603,77 @@ private fun TelemetryChartCard(
                 }
             }
 
+            if (filteredAppData != null) {
+                val isNotActiveFilter = RecordingSessionDetail.isOffScreenApp(filteredAppData.appName)
+                val filterAccent = if (isNotActiveFilter) {
+                    telemetryColors.warning
+                } else {
+                    MaterialTheme.colorScheme.primary
+                }
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = filterAccent.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, filterAccent.copy(alpha = 0.35f)),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FilterList,
+                                contentDescription = null,
+                                tint = filterAccent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = TelemetryFormatters.formatAppLabel(filteredAppData.appName),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = filterAccent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${TelemetryFormatters.formatDuration(filteredAppData.durationMillis)} • ${filteredAppData.sampleCount} samples",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(
+                                onClick = onClearAppFilter,
+                                modifier = Modifier.size(26.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear app filter",
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = !isolateSelectedApp,
+                                onClick = { onToggleIsolateApp(false) },
+                                label = { Text("Highlight") },
+                            )
+                            FilterChip(
+                                selected = isolateSelectedApp,
+                                onClick = { onToggleIsolateApp(true) },
+                                label = { Text("Only this app") },
+                            )
+                        }
+                    }
+                }
+            }
+
             if (inspectedSample != null) {
                 ScrubInspectorBanner(
                     sample = inspectedSample,
@@ -504,7 +681,7 @@ private fun TelemetryChartCard(
                     temperatureUnit = content.temperatureUnit,
                     onClear = { onScrubFractionChange(null) },
                 )
-            } else if (series.points.size >= 2) {
+            } else if (plotSeries.points.size >= 2) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -544,40 +721,58 @@ private fun TelemetryChartCard(
             val secondaryYAxisFormatter = remember(overlayMetric, content.temperatureUnit) {
                 overlayMetric?.let { axisFormatterFor(it, content.temperatureUnit) }
             }
+            val activeHighlightRanges = if (filteredAppData != null && !isolateSelectedApp) {
+                filteredAppData.highlightRanges
+            } else {
+                emptyList()
+            }
+            val activeHighlightColor = if (
+                filteredAppData != null && RecordingSessionDetail.isOffScreenApp(filteredAppData.appName)
+            ) {
+                telemetryColors.warning
+            } else {
+                chartColor
+            }
 
             TelemetryLineChart(
-                values = series.points,
+                values = plotSeries.points,
                 lineColor = chartColor,
                 height = 176.dp,
-                minY = series.minY,
-                maxY = series.maxY,
+                minY = plotSeries.minY,
+                maxY = plotSeries.maxY,
                 yAxisSteps = 4,
                 yAxisValueFormatter = yAxisFormatter,
-                xAxisLabels = content.xAxisLabels,
-                emptyLabel = "Not enough samples to plot ${selectedMetric.label.lowercase()}",
+                xAxisLabels = if (isIsolated) filteredAppData.xAxisLabels else content.xAxisLabels,
+                emptyLabel = if (isIsolated) {
+                    "Need at least 2 samples to plot ${TelemetryFormatters.formatAppLabel(filteredAppData.appName)}"
+                } else {
+                    "Not enough samples to plot ${selectedMetric.label.lowercase()}"
+                },
                 secondaryValues = secondarySeries?.points.orEmpty(),
                 secondaryLineColor = secondaryColor,
                 secondaryMinY = secondarySeries?.minY,
                 secondaryMaxY = secondarySeries?.maxY,
                 secondaryYAxisValueFormatter = secondaryYAxisFormatter,
+                highlightRanges = activeHighlightRanges,
+                highlightColor = activeHighlightColor,
                 selectedFraction = scrubFraction,
-                onScrubFractionChange = if (series.points.size >= 2) onScrubFractionChange else null,
+                onScrubFractionChange = if (plotSeries.points.size >= 2) onScrubFractionChange else null,
             )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                StatPill(label = "Min", value = series.minLabel, modifier = Modifier.weight(1f))
+                StatPill(label = "Min", value = statsSeries.minLabel, modifier = Modifier.weight(1f))
                 if (selectedMetric == ChartMetric.FPS) {
                     StatPill(
                         label = "1% Low",
-                        value = content.summary.onePercentLowFps?.toString() ?: "--",
+                        value = statsOnePercentLow?.toString() ?: "--",
                         modifier = Modifier.weight(1f),
                     )
                 }
-                StatPill(label = "Avg", value = series.avgLabel, modifier = Modifier.weight(1f))
-                StatPill(label = "Max", value = series.maxLabel, modifier = Modifier.weight(1f))
+                StatPill(label = "Avg", value = statsSeries.avgLabel, modifier = Modifier.weight(1f))
+                StatPill(label = "Max", value = statsSeries.maxLabel, modifier = Modifier.weight(1f))
             }
         }
     }
@@ -794,16 +989,37 @@ private fun DetailKeyValueRow(
 }
 
 @Composable
-private fun AppUsageRowCard(stat: AppUsageStat) {
+private fun AppUsageRowCard(
+    stat: AppUsageStat,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+) {
+    val telemetryColors = LocalTelemetryColors.current
+    val isNotActive = RecordingSessionDetail.isOffScreenApp(stat.appName)
+    val accentColor = if (isNotActive) {
+        telemetryColors.warning
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+
     Card(
+        onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+            width = if (isSelected) 1.5.dp else 1.dp,
+            color = if (isSelected) {
+                accentColor
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+            },
         ),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            containerColor = if (isSelected) {
+                accentColor.copy(alpha = 0.10f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainer
+            },
         ),
     ) {
         Column(
@@ -815,13 +1031,28 @@ private fun AppUsageRowCard(stat: AppUsageStat) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = stat.appName,
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Row(
                     modifier = Modifier.weight(1f),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "Selected on chart",
+                            tint = accentColor,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                    Text(
+                        text = stat.appName,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (isNotActive) telemetryColors.warning else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(
                     text = "${TelemetryFormatters.formatDuration(stat.durationMillis)} (${(stat.fraction * 100f).roundToInt()}%)",
                     style = MaterialTheme.typography.labelMedium,
@@ -834,6 +1065,7 @@ private fun AppUsageRowCard(stat: AppUsageStat) {
                     .fillMaxWidth()
                     .height(6.dp)
                     .clip(RoundedCornerShape(50)),
+                color = accentColor,
                 strokeCap = StrokeCap.Round,
                 trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             )

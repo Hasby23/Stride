@@ -104,22 +104,36 @@ object SurfaceFlingerParser {
 
     /**
      * Extracts the currently focused Android package name from `dumpsys window displays` output.
-     * Supports both `mCurrentFocus` and `mFocusedApp` lines across Android versions.
+     * Supports both `mCurrentFocus` and `mFocusedApp` lines across Android versions, and falls
+     * back to `mFocusedApp` whenever `mCurrentFocus` is transient system chrome (such as
+     * `NotificationShade` or `com.android.systemui`) so checking notifications doesn't hijack
+     * the active app being monitored.
      */
     fun parseFocusedPackage(dumpsysWindowOutput: String): String? {
         if (dumpsysWindowOutput.isBlank()) return null
 
         val focusMatch = currentFocusRegex.find(dumpsysWindowOutput)?.groupValues?.getOrNull(1)
-        if (!focusMatch.isNullOrBlank() && focusMatch != "null") {
-            return focusMatch.trim()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+
+        if (focusMatch != null && !isSystemOverlayFocus(focusMatch)) {
+            return focusMatch
         }
 
         val appMatch = focusedAppRegex.find(dumpsysWindowOutput)?.groupValues?.getOrNull(1)
-        if (!appMatch.isNullOrBlank() && appMatch != "null") {
-            return appMatch.trim()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+
+        if (appMatch != null && !isSystemOverlayFocus(appMatch)) {
+            return appMatch
         }
 
-        return null
+        return focusMatch?.takeIf { it.contains('.') }
+    }
+
+    private fun isSystemOverlayFocus(name: String): Boolean {
+        if (!name.contains('.')) return true
+        return name.equals("com.android.systemui", ignoreCase = true)
     }
 
     /**
@@ -207,7 +221,8 @@ object SurfaceFlingerParser {
         if (targetPackage.isBlank() || allNodes.isEmpty()) return emptyList()
 
         val directPackageNodes = allNodes.filter { node ->
-            node.name.contains(targetPackage, ignoreCase = true) &&
+            node.parentId != 0L &&
+                node.name.contains(targetPackage, ignoreCase = true) &&
                 excludedTreeTraversalTokens.none { token -> node.name.contains(token, ignoreCase = true) }
         }
         if (directPackageNodes.isEmpty()) return emptyList()
@@ -260,6 +275,17 @@ object SurfaceFlingerParser {
             .sortedBy { layerPriority(it, targetPackage) }
             .take(maxCandidates.coerceAtLeast(1))
             .toList()
+    }
+
+    /**
+     * Returns `true` for dedicated game/video buffer layers (`[BBQ]` and BLAST `SurfaceView`)
+     * that should take precedence over window UI chrome layers (`VRI-...`) when actively rendering
+     * so 120 Hz OS resume/transition animations on `VRI` never override a 60 FPS-locked game.
+     */
+    fun isPrimaryContentLayer(layerName: String): Boolean {
+        return layerName.contains("[BBQ]", ignoreCase = true) ||
+            (layerName.contains("SurfaceView", ignoreCase = true) &&
+                layerName.contains("(BLAST)", ignoreCase = true))
     }
 
     private fun layerPriority(layerName: String, targetPackage: String): Int = when {
@@ -345,9 +371,16 @@ object SurfaceFlingerParser {
             }
 
             if (matchedNowNs != null) {
-                val recent = timestamps.filter { ts ->
-                    val ageNs = matchedNowNs - ts
-                    ageNs in -MIN_TRAILING_TOLERANCE_NS..ONE_SECOND_NS
+                val latestAgeNs = matchedNowNs - latestPresentNs
+                // Anchor the first-poll window strictly to `latestPresentNs` (pure SurfaceFlinger
+                // clock, never wider than 1.000s) so cross-clock tolerance never overcounts frames.
+                val recent = if (latestAgeNs <= ONE_SECOND_NS) {
+                    timestamps.filter { ts ->
+                        val fromLatestNs = latestPresentNs - ts
+                        fromLatestNs in 0L..ONE_SECOND_NS
+                    }
+                } else {
+                    emptyList()
                 }
                 if (recent.isEmpty()) {
                     rawFps = 0.0
@@ -413,14 +446,16 @@ object SurfaceFlingerParser {
                             (avgIntervalNs * 1.75).toLong(),
                             MIN_TRAILING_TOLERANCE_NS,
                         )
+                        // Use hardware `frameSpanNs` whenever rendering spans at least the poll
+                        // window (including when `frameSpanNs > pollDeltaNs` after a slow poll so
+                        // we never inflate FPS by dividing a longer frame span by a shorter poll).
                         val isContinuous = frameSpanNs > 0L &&
-                            frameSpanNs <= pollDeltaNs + trailingToleranceNs &&
                             (pollDeltaNs - frameSpanNs) <= trailingToleranceNs
 
                         rawFps = if (isContinuous) {
                             newFrames.size * NANOS_PER_SECOND / frameSpanNs
                         } else {
-                            newFrames.size * NANOS_PER_SECOND / pollDeltaNs
+                            newFrames.size * NANOS_PER_SECOND / maxOf(pollDeltaNs, frameSpanNs)
                         }
                     } else {
                         collectConsecutiveDeltas(newFrames, frameDeltasNs)
@@ -436,7 +471,7 @@ object SurfaceFlingerParser {
                         rawFps = if (fillsWindow) {
                             (newFrames.size - 1) * NANOS_PER_SECOND / burstSpanNs
                         } else {
-                            newFrames.size * NANOS_PER_SECOND / pollDeltaNs
+                            newFrames.size * NANOS_PER_SECOND / maxOf(pollDeltaNs, burstSpanNs)
                         }
                     }
                     wasActive = true
@@ -448,7 +483,12 @@ object SurfaceFlingerParser {
                         }
                     }
                     collectConsecutiveDeltas(newFrames, frameDeltasNs)
-                    rawFps = newFrames.size * NANOS_PER_SECOND / pollDeltaNs
+                    val spanNs = if (previousState.wasActive) {
+                        maxOf(pollDeltaNs, newFrames.last() - previousState.lastPresentNs)
+                    } else {
+                        pollDeltaNs
+                    }
+                    rawFps = newFrames.size * NANOS_PER_SECOND / spanNs
                     wasActive = true
                 }
             }
@@ -551,6 +591,7 @@ object SurfaceFlingerParser {
         rawOutput: String,
         targetLayerQuery: String?,
         elapsedWindowMillis: Long = 1_000L,
+        allowGlobalFallback: Boolean = true,
     ): Double? {
         val safeWindowMs = elapsedWindowMillis.coerceAtLeast(100L)
         val displayRefreshHz = parseDisplayRefreshRate(rawOutput)
@@ -574,6 +615,10 @@ object SurfaceFlingerParser {
                     )
                 }
             }
+        }
+
+        if (!allowGlobalFallback) {
+            return null
         }
 
         val legacyTotalFrames = parseLegacyTotalFrames(rawOutput)

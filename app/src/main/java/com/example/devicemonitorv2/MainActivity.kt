@@ -80,6 +80,7 @@ class MainActivity : ComponentActivity() {
                     onToggleOverlay = ::handleToggleOverlay,
                     onToggleOverlayLock = ::handleToggleOverlayLock,
                     onToggleRecording = ::handleToggleRecording,
+                    onSelectPinnedApp = ::handleSelectPinnedApp,
                     onSyncAutomation = ::handleSyncAutomation,
                     onRequestShizukuPermission = ::handleRequestShizukuPermission,
                 )
@@ -139,6 +140,10 @@ class MainActivity : ComponentActivity() {
             requestNotificationPermissionIfNeeded()
             MonitoringService.sendAction(this, MonitoringService.ACTION_START_RECORDING)
         }
+    }
+
+    private fun handleSelectPinnedApp(packageName: String?) {
+        MonitoringService.pinApp(this, packageName)
     }
 
     private fun handleSyncAutomation() {

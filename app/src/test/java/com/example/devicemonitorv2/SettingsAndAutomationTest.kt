@@ -101,6 +101,7 @@ class SettingsAndAutomationTest {
             AutoRecordCommand.StartAutoSession("com.game.watched", showHud = true),
             controller.evaluate("com.game.watched", settings, isCurrentlyRecording = false, isOverlayCurrentlyActive = false),
         )
+        assertEquals("com.game.watched", controller.activeWatchedPackage)
 
         // Brief 2-tick notification shade interruption -> does NOT stop
         assertEquals(
@@ -130,6 +131,7 @@ class SettingsAndAutomationTest {
             AutoRecordCommand.StopAutoSession(hideHud = true),
             controller.evaluate("com.android.launcher3", settings, isCurrentlyRecording = true, isOverlayCurrentlyActive = true),
         )
+        assertNull(controller.activeWatchedPackage)
     }
 
     @Test

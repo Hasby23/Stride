@@ -71,6 +71,44 @@ class SessionAndViewModelTest {
     }
 
     @Test
+    fun buildSessionEntity_prefersActiveAppOverInBackgroundForPrimaryApp() {
+        val samples = listOf(
+            TelemetrySample(1_000L, fps = 60, batteryPercent = 80, batteryTempCelsius = 36f, foregroundApp = "com.game.pinned"),
+            TelemetrySample(2_000L, fps = 0, batteryPercent = 80, batteryTempCelsius = 35f, foregroundApp = RecordingSessionDetail.IN_BACKGROUND_APP),
+            TelemetrySample(3_000L, fps = 0, batteryPercent = 80, batteryTempCelsius = 35f, foregroundApp = RecordingSessionDetail.IN_BACKGROUND_APP),
+            TelemetrySample(4_000L, fps = 0, batteryPercent = 80, batteryTempCelsius = 35f, foregroundApp = RecordingSessionDetail.IN_BACKGROUND_APP),
+        )
+
+        val entity = DefaultSessionRepository.buildSessionEntity(samples)!!
+        assertEquals("com.game.pinned", entity.primaryApp)
+
+        val detail = RecordingSessionDetail(
+            summary = SessionSummary(
+                id = 1L,
+                startedAtMillis = 1_000L,
+                endedAtMillis = 4_000L,
+                sampleCount = 4,
+                avgFps = entity.avgFps,
+                minFps = entity.minFps,
+                maxFps = entity.maxFps,
+                minTempCelsius = entity.minTempCelsius,
+                maxTempCelsius = entity.maxTempCelsius,
+                startBatteryPercent = entity.startBatteryPercent,
+                endBatteryPercent = entity.endBatteryPercent,
+                primaryApp = entity.primaryApp,
+            ),
+            samples = samples,
+        )
+
+        val breakdown = detail.appBreakdown.associateBy { it.appName }
+        assertEquals(2, breakdown.size)
+        assertTrue(breakdown.containsKey("com.game.pinned"))
+        assertTrue(breakdown.containsKey(RecordingSessionDetail.IN_BACKGROUND_APP))
+        assertEquals(500L, breakdown["com.game.pinned"]?.durationMillis)
+        assertEquals(2_500L, breakdown[RecordingSessionDetail.IN_BACKGROUND_APP]?.durationMillis)
+    }
+
+    @Test
     fun historyViewModel_emitsEmptyThenContentAndDeletesSession() = runTest {
         val fakeRepo = FakeSessionRepository()
         val viewModel = HistoryViewModel(fakeRepo)

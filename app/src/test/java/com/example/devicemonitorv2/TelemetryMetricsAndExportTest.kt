@@ -273,6 +273,27 @@ class TelemetryMetricsAndExportTest {
     }
 
     @Test
+    fun telemetryRepository_setPinnedPackageTrimsAndClearsOffScreenFlagOnUnpin() {
+        val repo = DefaultTelemetryRepository(StubShizukuDataSource())
+
+        repo.setPinnedPackage("  com.miHoYo.GenshinImpact  ")
+        assertEquals("com.miHoYo.GenshinImpact", repo.controlState.value.pinnedPackage)
+
+        repo.publishTelemetry(
+            com.example.devicemonitorv2.domain.model.TelemetrySnapshot(
+                fps = 0,
+                foregroundApp = "com.miHoYo.GenshinImpact",
+                isPinnedTargetOnScreen = false,
+            ),
+        )
+        assertFalse(repo.liveTelemetry.value.isPinnedTargetOnScreen)
+
+        repo.setPinnedPackage("   ")
+        assertNull(repo.controlState.value.pinnedPackage)
+        assertTrue(repo.liveTelemetry.value.isPinnedTargetOnScreen)
+    }
+
+    @Test
     fun formatDrainRate_computesPercentPerHourOnlyForValidDrops() {
         assertEquals(
             "12.0%/hr",
@@ -323,6 +344,60 @@ class TelemetryMetricsAndExportTest {
         )
         assertEquals("104.0°F", contentF.temperatureSeries.maxLabel)
         assertEquals(104, contentF.temperatureSeries.points.last().roundToInt())
+    }
+
+    @Test
+    fun buildFilteredAppChartData_computesHighlightRangesAndPerAppStats() {
+        val samples = listOf(
+            TelemetrySample(10_000L, fps = 60, batteryPercent = 90, batteryTempCelsius = 35f, foregroundApp = "com.game.a", onePercentLowFps = 55, powerWatts = 4.5f),
+            TelemetrySample(12_000L, fps = 58, batteryPercent = 90, batteryTempCelsius = 36f, foregroundApp = "com.game.a", onePercentLowFps = 52, powerWatts = 4.7f),
+            TelemetrySample(14_000L, fps = 0, batteryPercent = 89, batteryTempCelsius = 35f, foregroundApp = RecordingSessionDetail.IN_BACKGROUND_APP, powerWatts = 1.5f),
+            TelemetrySample(16_000L, fps = 0, batteryPercent = 89, batteryTempCelsius = 34f, foregroundApp = RecordingSessionDetail.IN_BACKGROUND_APP, powerWatts = 1.4f),
+            TelemetrySample(18_000L, fps = 60, batteryPercent = 88, batteryTempCelsius = 36f, foregroundApp = "com.game.a", onePercentLowFps = 56, powerWatts = 4.6f),
+        )
+        val detail = RecordingSessionDetail(
+            summary = SessionSummary(
+                id = 5L,
+                startedAtMillis = 10_000L,
+                endedAtMillis = 18_000L,
+                sampleCount = 5,
+                avgFps = 35.6f,
+                minFps = 0,
+                maxFps = 60,
+                minTempCelsius = 34f,
+                maxTempCelsius = 36f,
+                startBatteryPercent = 90,
+                endBatteryPercent = 88,
+                primaryApp = "com.game.a",
+            ),
+            samples = samples,
+        )
+
+        val content = SessionDetailViewModel.buildContentState(detail)
+        val gameFilter = SessionDetailViewModel.buildFilteredAppChartData(content, "com.game.a")!!
+        val inBackgroundFilter = SessionDetailViewModel.buildFilteredAppChartData(
+            content,
+            RecordingSessionDetail.IN_BACKGROUND_APP,
+        )!!
+
+        // Game appeared in 2 disjoint segments: [0.0..0.375] and [0.875..1.0]
+        assertEquals(2, gameFilter.highlightRanges.size)
+        assertEquals(0f, gameFilter.highlightRanges[0].start, 0.001f)
+        assertEquals(0.375f, gameFilter.highlightRanges[0].endInclusive, 0.001f)
+        assertEquals(0.875f, gameFilter.highlightRanges[1].start, 0.001f)
+        assertEquals(1f, gameFilter.highlightRanges[1].endInclusive, 0.001f)
+
+        // Per-app stats for game exclude the 0 FPS "In background" samples
+        assertEquals(3, gameFilter.sampleCount)
+        assertEquals("58", gameFilter.fpsSeries.minLabel)
+        assertEquals("60", gameFilter.fpsSeries.maxLabel)
+        assertEquals("59.3", gameFilter.fpsSeries.avgLabel)
+
+        // In background appeared in 1 middle segment: [0.375..0.875] with 0 FPS
+        assertEquals(1, inBackgroundFilter.highlightRanges.size)
+        assertEquals(0.375f, inBackgroundFilter.highlightRanges[0].start, 0.001f)
+        assertEquals(0.875f, inBackgroundFilter.highlightRanges[0].endInclusive, 0.001f)
+        assertEquals("0", inBackgroundFilter.fpsSeries.maxLabel)
     }
 }
 

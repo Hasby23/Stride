@@ -14,6 +14,20 @@ data class ChartSeriesData(
     val maxY: Float?,
 )
 
+data class FilteredAppChartData(
+    val appName: String,
+    val sampleCount: Int,
+    val durationMillis: Long,
+    val samples: List<TelemetrySample>,
+    val fpsSeries: ChartSeriesData,
+    val powerSeries: ChartSeriesData,
+    val temperatureSeries: ChartSeriesData,
+    val batterySeries: ChartSeriesData,
+    val onePercentLowFps: Int?,
+    val xAxisLabels: List<String>,
+    val highlightRanges: List<ClosedFloatingPointRange<Float>>,
+)
+
 sealed interface SessionDetailUiState {
     data object Loading : SessionDetailUiState
     data object NotFound : SessionDetailUiState

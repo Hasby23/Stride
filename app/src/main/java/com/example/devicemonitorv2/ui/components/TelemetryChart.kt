@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -28,6 +29,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -190,6 +192,8 @@ fun TelemetryLineChart(
     secondaryMinY: Float? = null,
     secondaryMaxY: Float? = null,
     secondaryYAxisValueFormatter: ((Float) -> String)? = null,
+    highlightRanges: List<ClosedFloatingPointRange<Float>> = emptyList(),
+    highlightColor: Color = lineColor,
     selectedFraction: Float? = null,
     onScrubFractionChange: ((Float?) -> Unit)? = null,
 ) {
@@ -411,6 +415,35 @@ fun TelemetryLineChart(
                         val haloColor = lineColor.copy(alpha = 0.25f)
                         val lastOffset = Offset(lastX, lastY)
 
+                        val hasHighlights = highlightRanges.isNotEmpty()
+                        val highlightPixelSpans = if (hasHighlights) {
+                            highlightRanges.map { range ->
+                                val left = paddingHorizontal + range.start.coerceIn(0f, 1f) * chartWidth
+                                val right = (paddingHorizontal + range.endInclusive.coerceIn(0f, 1f) * chartWidth)
+                                    .coerceAtLeast(left + 2.dp.toPx())
+                                left to right
+                            }
+                        } else {
+                            emptyList()
+                        }
+                        val highlightBandColor = highlightColor.copy(alpha = 0.12f)
+                        val highlightTopBarColor = highlightColor.copy(alpha = 0.85f)
+                        val highlightTopBarHeight = 2.5.dp.toPx()
+                        val dimmedFillBrush = if (hasHighlights) {
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    lineColor.copy(alpha = 0.07f),
+                                    lineColor.copy(alpha = 0.01f),
+                                ),
+                                startY = paddingVertical,
+                                endY = bottomY,
+                            )
+                        } else {
+                            null
+                        }
+                        val dimmedLineColor = lineColor.copy(alpha = 0.22f)
+                        val dimmedSecondaryColor = secondaryLineColor.copy(alpha = 0.25f)
+
                         onDrawBehind {
                             if (showGrid) {
                                 for (step in 0..safeSteps) {
@@ -425,20 +458,67 @@ fun TelemetryLineChart(
                                 }
                             }
 
-                            drawPath(path = fillPath, brush = fillBrush)
-                            drawPath(path = linePath, color = lineColor, style = lineStroke)
+                            if (!hasHighlights) {
+                                drawPath(path = fillPath, brush = fillBrush)
+                                drawPath(path = linePath, color = lineColor, style = lineStroke)
 
-                            if (secondaryPath != null && secondaryStroke != null) {
-                                drawPath(
-                                    path = secondaryPath,
-                                    color = secondaryLineColor.copy(alpha = 0.9f),
-                                    style = secondaryStroke,
-                                )
-                            }
+                                if (secondaryPath != null && secondaryStroke != null) {
+                                    drawPath(
+                                        path = secondaryPath,
+                                        color = secondaryLineColor.copy(alpha = 0.9f),
+                                        style = secondaryStroke,
+                                    )
+                                }
 
-                            if (latestSelectedFraction == null) {
-                                drawCircle(color = haloColor, radius = haloRadius, center = lastOffset)
-                                drawCircle(color = lineColor, radius = dotRadius, center = lastOffset)
+                                if (latestSelectedFraction == null) {
+                                    drawCircle(color = haloColor, radius = haloRadius, center = lastOffset)
+                                    drawCircle(color = lineColor, radius = dotRadius, center = lastOffset)
+                                }
+                            } else {
+                                for ((left, right) in highlightPixelSpans) {
+                                    val spanWidth = (right - left).coerceAtLeast(1f)
+                                    drawRect(
+                                        color = highlightBandColor,
+                                        topLeft = Offset(left, paddingVertical),
+                                        size = Size(spanWidth, chartHeight),
+                                    )
+                                    drawRect(
+                                        color = highlightTopBarColor,
+                                        topLeft = Offset(left, paddingVertical),
+                                        size = Size(spanWidth, highlightTopBarHeight),
+                                    )
+                                }
+
+                                if (dimmedFillBrush != null) {
+                                    drawPath(path = fillPath, brush = dimmedFillBrush)
+                                }
+                                drawPath(path = linePath, color = dimmedLineColor, style = lineStroke)
+                                if (secondaryPath != null && secondaryStroke != null) {
+                                    drawPath(
+                                        path = secondaryPath,
+                                        color = dimmedSecondaryColor,
+                                        style = secondaryStroke,
+                                    )
+                                }
+
+                                for ((left, right) in highlightPixelSpans) {
+                                    clipRect(
+                                        left = left,
+                                        top = 0f,
+                                        right = right,
+                                        bottom = size.height,
+                                    ) {
+                                        drawPath(path = fillPath, brush = fillBrush)
+                                        drawPath(path = linePath, color = lineColor, style = lineStroke)
+                                        if (secondaryPath != null && secondaryStroke != null) {
+                                            drawPath(
+                                                path = secondaryPath,
+                                                color = secondaryLineColor.copy(alpha = 0.95f),
+                                                style = secondaryStroke,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

@@ -3,6 +3,7 @@ package com.example.devicemonitorv2.ui.dashboard
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -25,6 +27,7 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeviceThermostat
 import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Layers
@@ -33,6 +36,8 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Storage
@@ -41,18 +46,28 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.devicemonitorv2.domain.model.DeviceHardwareInfo
 import com.example.devicemonitorv2.domain.model.FpsSource
+import com.example.devicemonitorv2.domain.model.InstalledAppInfo
 import com.example.devicemonitorv2.domain.model.MonitoringControlState
 import com.example.devicemonitorv2.domain.model.ResourceUsage
 import com.example.devicemonitorv2.domain.model.ShizukuState
@@ -87,6 +103,7 @@ fun DashboardRoute(
     onToggleOverlay: () -> Unit,
     onToggleOverlayLock: () -> Unit,
     onToggleRecording: () -> Unit,
+    onSelectPinnedApp: (String?) -> Unit,
     onRequestShizukuPermission: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -96,6 +113,8 @@ fun DashboardRoute(
         onToggleOverlay = onToggleOverlay,
         onToggleOverlayLock = onToggleOverlayLock,
         onToggleRecording = onToggleRecording,
+        onSelectPinnedApp = onSelectPinnedApp,
+        onRefreshInstalledApps = viewModel::refreshInstalledApps,
         onRequestShizukuPermission = onRequestShizukuPermission,
         modifier = modifier,
     )
@@ -109,7 +128,17 @@ fun DashboardScreen(
     onRequestShizukuPermission: () -> Unit,
     modifier: Modifier = Modifier,
     onToggleOverlayLock: () -> Unit = {},
+    onSelectPinnedApp: (String?) -> Unit = {},
+    onRefreshInstalledApps: () -> Unit = {},
 ) {
+    var showTargetAppPicker by remember { mutableStateOf(false) }
+
+    val pinnedDisplayName = remember(uiState.controlState.pinnedPackage, uiState.installedApps) {
+        val pkg = uiState.controlState.pinnedPackage ?: return@remember null
+        uiState.installedApps.firstOrNull { it.packageName == pkg }?.appName
+            ?: TelemetryFormatters.formatAppLabel(pkg)
+    }
+
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
@@ -127,12 +156,30 @@ fun DashboardScreen(
                 recentFpsHistory = uiState.recentFpsHistory,
                 samplingIntervalMillis = uiState.samplingIntervalMillis,
                 controlState = uiState.controlState,
+                pinnedDisplayName = pinnedDisplayName,
                 autoRecordArmedCount = uiState.autoRecordArmedCount,
                 recordingElapsedMillis = uiState.recordingElapsedMillis,
                 onToggleOverlay = onToggleOverlay,
                 onToggleOverlayLock = onToggleOverlayLock,
                 onToggleRecording = onToggleRecording,
             )
+        }
+
+        if (uiState.shizukuState.status == ShizukuStatus.READY || uiState.controlState.pinnedPackage != null) {
+            item(key = "target_app_strip", contentType = "target_app_strip") {
+                TargetAppStrip(
+                    pinnedPackage = uiState.controlState.pinnedPackage,
+                    pinnedDisplayName = pinnedDisplayName,
+                    isPinnedTargetOnScreen = uiState.telemetry.isPinnedTargetOnScreen,
+                    onOpenPicker = {
+                        if (uiState.installedApps.isEmpty()) {
+                            onRefreshInstalledApps()
+                        }
+                        showTargetAppPicker = true
+                    },
+                    onClearPinned = { onSelectPinnedApp(null) },
+                )
+            }
         }
 
         item(key = "low_power_row", contentType = "metric_row") {
@@ -147,6 +194,8 @@ fun DashboardScreen(
             ShizukuStatusStrip(
                 shizukuState = uiState.shizukuState,
                 foregroundApp = uiState.telemetry.foregroundApp,
+                pinnedPackage = uiState.controlState.pinnedPackage,
+                isPinnedTargetOnScreen = uiState.telemetry.isPinnedTargetOnScreen,
                 onRequestPermission = onRequestShizukuPermission,
             )
         }
@@ -157,6 +206,19 @@ fun DashboardScreen(
                 resources = uiState.systemResources,
             )
         }
+    }
+
+    if (showTargetAppPicker) {
+        TargetAppPickerBottomSheet(
+            installedApps = uiState.installedApps,
+            selectedPackage = uiState.controlState.pinnedPackage,
+            isLoading = uiState.isLoadingApps,
+            onSelectPackage = { pkg ->
+                onSelectPinnedApp(pkg)
+                showTargetAppPicker = false
+            },
+            onDismiss = { showTargetAppPicker = false },
+        )
     }
 }
 
@@ -226,6 +288,7 @@ private fun LiveFpsHeroCard(
     recentFpsHistory: List<Int>,
     samplingIntervalMillis: Long,
     controlState: MonitoringControlState,
+    pinnedDisplayName: String?,
     autoRecordArmedCount: Int,
     recordingElapsedMillis: Long,
     onToggleOverlay: () -> Unit,
@@ -340,9 +403,18 @@ private fun LiveFpsHeroCard(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        if (autoRecordArmedCount > 0) {
+                        val isPinned = controlState.pinnedPackage != null
+                        val isOffScreen = isPinned && !telemetry.isPinnedTargetOnScreen
+                        if (isPinned) {
+                            Icon(
+                                imageVector = Icons.Rounded.PushPin,
+                                contentDescription = if (isOffScreen) "Pinned app in background" else "Pinned app",
+                                tint = if (isOffScreen) telemetryColors.warning else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        } else if (autoRecordArmedCount > 0) {
                             Icon(
                                 imageVector = Icons.Rounded.AutoMode,
                                 contentDescription = "Auto-record armed",
@@ -351,9 +423,17 @@ private fun LiveFpsHeroCard(
                             )
                         }
                         Text(
-                            text = TelemetryFormatters.formatAppLabel(telemetry.foregroundApp),
+                            text = when {
+                                isOffScreen -> "In background"
+                                isPinned -> pinnedDisplayName ?: TelemetryFormatters.formatAppLabel(controlState.pinnedPackage)
+                                else -> TelemetryFormatters.formatAppLabel(telemetry.foregroundApp)
+                            },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (isOffScreen) {
+                                telemetryColors.warning
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -670,16 +750,305 @@ private fun MetricTileCard(
 }
 
 @Composable
+private fun TargetAppStrip(
+    pinnedPackage: String?,
+    pinnedDisplayName: String?,
+    isPinnedTargetOnScreen: Boolean,
+    onOpenPicker: () -> Unit,
+    onClearPinned: () -> Unit,
+) {
+    val telemetryColors = LocalTelemetryColors.current
+    val isPinned = pinnedPackage != null
+    val isOffScreen = isPinned && !isPinnedTargetOnScreen
+    val iconTint = when {
+        isOffScreen -> telemetryColors.warning
+        isPinned -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Card(
+        onClick = onOpenPicker,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        border = if (isPinned) {
+            BorderStroke(
+                width = 1.dp,
+                color = iconTint.copy(alpha = 0.45f),
+            )
+        } else {
+            cardBorder()
+        },
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = if (isPinned) 6.dp else 14.dp, top = 11.dp, bottom = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.PushPin,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isPinned) {
+                        "Target: ${pinnedDisplayName ?: TelemetryFormatters.formatAppLabel(pinnedPackage)}"
+                    } else {
+                        "Target: Auto (Focused app)"
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = when {
+                        isOffScreen -> "In background • Recording 0 FPS"
+                        isPinned -> "Locked • Ignores floating windows & notifications"
+                        else -> "Tap to lock recording onto a specific app"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isOffScreen) {
+                        telemetryColors.warning
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (isPinned) {
+                IconButton(
+                    onClick = onClearPinned,
+                    modifier = Modifier.size(34.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Unpin target app",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            } else {
+                Text(
+                    text = "Select",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TargetAppPickerBottomSheet(
+    installedApps: List<InstalledAppInfo>,
+    selectedPackage: String?,
+    isLoading: Boolean,
+    onSelectPackage: (String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    val filteredApps = remember(installedApps, selectedPackage, query) {
+        val trimmed = query.trim()
+        val matching = if (trimmed.isBlank()) {
+            installedApps
+        } else {
+            installedApps.filter { app ->
+                app.appName.contains(trimmed, ignoreCase = true) ||
+                    app.packageName.contains(trimmed, ignoreCase = true)
+            }
+        }
+        matching.sortedWith(
+            compareByDescending<InstalledAppInfo> { it.packageName == selectedPackage }
+                .thenBy { it.appName.lowercase() },
+        )
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Target App Lock",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                TextButton(onClick = onDismiss) {
+                    Text("Close")
+                }
+            }
+
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                placeholder = { Text("Search apps or package names...") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                    )
+                },
+                trailingIcon = if (query.isNotEmpty()) {
+                    {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Clear search",
+                            modifier = Modifier.clickable { query = "" },
+                        )
+                    }
+                } else {
+                    null
+                },
+                shape = RoundedCornerShape(14.dp),
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onSelectPackage(null) }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                RadioButton(
+                    selected = selectedPackage == null,
+                    onClick = { onSelectPackage(null) },
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto (Focused app)",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "Follows whichever app is active on screen",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+            when {
+                isLoading && installedApps.isEmpty() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                }
+                filteredApps.isEmpty() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(140.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (query.isBlank()) "No launchable apps found." else "No matching apps.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(340.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        items(
+                            items = filteredApps,
+                            key = { it.packageName },
+                            contentType = { "target_app_row" },
+                        ) { app ->
+                            val isSelected = app.packageName == selectedPackage
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onSelectPackage(app.packageName) }
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                RadioButton(
+                                    selected = isSelected,
+                                    onClick = { onSelectPackage(app.packageName) },
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = app.appName,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = app.packageName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ShizukuStatusStrip(
     shizukuState: ShizukuState,
     foregroundApp: String?,
+    pinnedPackage: String?,
+    isPinnedTargetOnScreen: Boolean,
     onRequestPermission: () -> Unit,
 ) {
     val telemetryColors = LocalTelemetryColors.current
+    val readyDescription = when {
+        pinnedPackage != null && !isPinnedTargetOnScreen -> "Pinned to $pinnedPackage (in background)"
+        pinnedPackage != null -> "Locked to $pinnedPackage"
+        foregroundApp != null -> "Tracking $foregroundApp"
+        else -> "System-wide frame stats enabled"
+    }
     val (statusTitle, statusDescription, statusColor, statusIcon) = when (shizukuState.status) {
         ShizukuStatus.READY -> Quadruple(
             "Shizuku Active",
-            foregroundApp?.let { "Tracking $it" } ?: "System-wide frame stats enabled",
+            readyDescription,
             telemetryColors.good,
             Icons.Rounded.CheckCircle,
         )

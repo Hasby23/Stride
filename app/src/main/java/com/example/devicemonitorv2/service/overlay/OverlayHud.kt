@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
@@ -83,6 +84,9 @@ fun OverlayHud(
     powerWatts: Float? = null,
     isCharging: Boolean = false,
     recordingElapsedMillis: Long = 0L,
+    pinnedPackage: String? = null,
+    isPinnedTargetOnScreen: Boolean = true,
+    canPinCurrentApp: Boolean = false,
     isLocked: Boolean = false,
     isExpanded: Boolean = false,
     temperatureUnit: TemperatureUnit = TemperatureUnit.CELSIUS,
@@ -93,6 +97,7 @@ fun OverlayHud(
     activeAlert: TelemetryAlert? = null,
     onToggleExpanded: () -> Unit = {},
     onToggleRecording: () -> Unit = {},
+    onTogglePin: () -> Unit = {},
     onLockOverlay: () -> Unit = {},
     onCloseOverlay: () -> Unit = {},
 ) {
@@ -120,6 +125,7 @@ fun OverlayHud(
     // Pre-build menu icon vectors when the HUD mounts so the first expand tap never stalls.
     val recordIcon = remember { Icons.Rounded.FiberManualRecord }
     val stopIcon = remember { Icons.Rounded.Stop }
+    val pinIcon = remember { Icons.Rounded.PushPin }
     val lockIcon = remember { Icons.Rounded.Lock }
     val closeIcon = remember { Icons.Rounded.Close }
     val warnIcon = remember { Icons.Rounded.WarningAmber }
@@ -229,17 +235,67 @@ fun OverlayHud(
                 maxLines = 1,
             )
 
-            if (showAppName && !foregroundApp.isNullOrBlank()) {
-                HudSeparator()
-                Text(
-                    text = formatShortPackageName(foregroundApp),
-                    color = HudTextSecondary,
-                    fontSize = (11f * fontScale).sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 88.dp),
-                )
+            when {
+                pinnedPackage != null && !isPinnedTargetOnScreen -> {
+                    HudSeparator()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = pinIcon,
+                            contentDescription = "Pinned app in background",
+                            tint = FpsWarn,
+                            modifier = Modifier.size((11f * fontScale).dp),
+                        )
+                        Text(
+                            text = "In background",
+                            color = FpsWarn,
+                            fontSize = (11f * fontScale).sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 112.dp),
+                        )
+                    }
+                }
+                pinnedPackage != null -> {
+                    HudSeparator()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = pinIcon,
+                            contentDescription = "Pinned app",
+                            tint = FpsGood,
+                            modifier = Modifier.size((11f * fontScale).dp),
+                        )
+                        if (showAppName) {
+                            Text(
+                                text = formatShortPackageName(pinnedPackage),
+                                color = HudTextPrimary,
+                                fontSize = (11f * fontScale).sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 88.dp),
+                            )
+                        }
+                    }
+                }
+                showAppName && !foregroundApp.isNullOrBlank() -> {
+                    HudSeparator()
+                    Text(
+                        text = formatShortPackageName(foregroundApp),
+                        color = HudTextSecondary,
+                        fontSize = (11f * fontScale).sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 88.dp),
+                    )
+                }
             }
         }
 
@@ -268,16 +324,32 @@ fun OverlayHud(
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                if (onePercentLowFps != null) {
+                val statusParts = buildList {
+                    if (onePercentLowFps != null) {
+                        add("1% low $onePercentLowFps FPS")
+                    }
+                    if (pinnedPackage != null) {
+                        val pinnedName = formatShortPackageName(pinnedPackage)
+                        add(
+                            if (isPinnedTargetOnScreen) {
+                                "Pinned: $pinnedName"
+                            } else {
+                                "Pinned: $pinnedName (in background)"
+                            },
+                        )
+                    }
+                }
+                if (statusParts.isNotEmpty()) {
                     Text(
-                        text = "1% low $onePercentLowFps FPS",
-                        color = HudTextSecondary,
+                        text = statusParts.joinToString(" • "),
+                        color = if (pinnedPackage != null && !isPinnedTargetOnScreen) FpsWarn else HudTextSecondary,
                         style = TextStyle(
                             fontSize = (10f * fontScale).sp,
                             fontWeight = FontWeight.Medium,
                             fontFeatureSettings = "tnum",
                         ),
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -302,6 +374,22 @@ fun OverlayHud(
                         fontScale = fontScale,
                         onClick = onToggleRecording,
                     )
+
+                    if (pinnedPackage != null || canPinCurrentApp) {
+                        val isPinned = pinnedPackage != null
+                        HudActionChip(
+                            icon = pinIcon,
+                            label = if (isPinned) "Unpin" else "Pin",
+                            iconTint = FpsGood,
+                            backgroundColor = if (isPinned) {
+                                FpsGood.copy(alpha = 0.22f)
+                            } else {
+                                HudActionBg
+                            },
+                            fontScale = fontScale,
+                            onClick = onTogglePin,
+                        )
+                    }
 
                     HudActionChip(
                         icon = lockIcon,

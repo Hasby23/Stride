@@ -21,6 +21,7 @@ interface TelemetryRepository {
     fun setOverlayActive(active: Boolean)
     fun setOverlayLocked(locked: Boolean)
     fun setRecordingState(recording: Boolean, startedAtMillis: Long? = null)
+    fun setPinnedPackage(packageName: String?)
     fun setActiveAlert(alert: TelemetryAlert?)
     fun requestShizukuPermission()
     fun refreshShizukuPermission()
@@ -77,6 +78,18 @@ class DefaultTelemetryRepository(
                 isRecording = recording,
                 recordingStartedAtMillis = if (recording) startedAtMillis else null,
             )
+        }
+    }
+
+    override fun setPinnedPackage(packageName: String?) {
+        val normalized = packageName?.trim()?.takeIf { it.isNotEmpty() }
+        _controlState.update {
+            it.copy(pinnedPackage = normalized)
+        }
+        if (normalized == null) {
+            _liveTelemetry.update { current ->
+                if (current.isPinnedTargetOnScreen) current else current.copy(isPinnedTargetOnScreen = true)
+            }
         }
     }
 

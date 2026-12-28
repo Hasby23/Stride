@@ -27,6 +27,7 @@ class AutoRecordController(
     private val exitGraceTicks: Int = DEFAULT_EXIT_GRACE_TICKS,
 ) {
     private var autoSessionActive = false
+    private var activePackage: String? = null
     private var hudShownByAutoSession = false
     private var candidatePackage: String? = null
     private var candidateMatchCount = 0
@@ -36,8 +37,12 @@ class AutoRecordController(
     val isAutoSessionActive: Boolean
         get() = autoSessionActive
 
+    val activeWatchedPackage: String?
+        get() = if (autoSessionActive) activePackage else null
+
     fun reset() {
         autoSessionActive = false
+        activePackage = null
         hudShownByAutoSession = false
         candidatePackage = null
         candidateMatchCount = 0
@@ -47,6 +52,7 @@ class AutoRecordController(
 
     fun onManualRecordingStarted() {
         autoSessionActive = false
+        activePackage = null
         hudShownByAutoSession = false
         candidatePackage = null
         candidateMatchCount = 0
@@ -54,10 +60,13 @@ class AutoRecordController(
     }
 
     fun onManualRecordingStopped(currentForegroundPackage: String?) {
-        if (autoSessionActive && !currentForegroundPackage.isNullOrBlank()) {
-            suppressedPackage = currentForegroundPackage
+        val packageToSuppress = currentForegroundPackage?.trim()?.takeIf { it.isNotBlank() }
+            ?: activePackage
+        if (autoSessionActive && !packageToSuppress.isNullOrBlank()) {
+            suppressedPackage = packageToSuppress
         }
         autoSessionActive = false
+        activePackage = null
         hudShownByAutoSession = false
         candidatePackage = null
         candidateMatchCount = 0
@@ -98,12 +107,14 @@ class AutoRecordController(
             if (!isCurrentlyRecording) {
                 // Recording ended externally.
                 autoSessionActive = false
+                activePackage = null
                 hudShownByAutoSession = false
                 consecutiveOutsideTicks = 0
                 return AutoRecordCommand.None
             }
 
             if (isWatchedForeground) {
+                activePackage = normalizedPkg
                 consecutiveOutsideTicks = 0
                 return AutoRecordCommand.None
             }
@@ -112,6 +123,7 @@ class AutoRecordController(
             if (consecutiveOutsideTicks >= exitGraceTicks) {
                 val hideHud = hudShownByAutoSession && isOverlayCurrentlyActive
                 autoSessionActive = false
+                activePackage = null
                 hudShownByAutoSession = false
                 consecutiveOutsideTicks = 0
                 candidatePackage = null
@@ -144,6 +156,7 @@ class AutoRecordController(
 
         if (candidateMatchCount >= enterDebounceTicks) {
             autoSessionActive = true
+            activePackage = normalizedPkg
             val shouldShowHud = settings.autoShowHudOnAutoRecord && !isOverlayCurrentlyActive
             hudShownByAutoSession = shouldShowHud
             candidatePackage = null

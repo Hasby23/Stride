@@ -94,6 +94,13 @@ data class RecordingSessionDetail(
 
     companion object {
         const val UNKNOWN_APP = "Unknown"
+        const val IN_BACKGROUND_APP = "In background"
+
+        fun isOffScreenApp(appName: String): Boolean {
+            val trimmed = appName.trim()
+            return trimmed.equals(IN_BACKGROUND_APP, ignoreCase = true) ||
+                trimmed.equals("Not active", ignoreCase = true)
+        }
     }
 }
 

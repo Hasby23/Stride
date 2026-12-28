@@ -138,9 +138,13 @@ fun buildSessionSummaryEntity(
     val avgPowerWatts = if (powerValues.isNotEmpty()) powerValues.average().toFloat() else null
     val peakPowerWatts = powerValues.maxOrNull()
 
-    val primaryApp = ordered
+    val nonBlankApps = ordered
         .map { it.foregroundApp.trim() }
         .filter { it.isNotBlank() }
+    val activeApps = nonBlankApps.filterNot {
+        RecordingSessionDetail.isOffScreenApp(it)
+    }
+    val primaryApp = (if (activeApps.isNotEmpty()) activeApps else nonBlankApps)
         .groupingBy { it }
         .eachCount()
         .maxByOrNull { it.value }

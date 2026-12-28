@@ -44,6 +44,7 @@ data class TelemetrySnapshot(
     val batteryCurrentMa: Int? = null,
     val isCharging: Boolean = false,
     val foregroundApp: String? = null,
+    val isPinnedTargetOnScreen: Boolean = true,
     val fpsSource: FpsSource = FpsSource.CHOREOGRAPHER,
 )
 
@@ -65,4 +66,5 @@ data class MonitoringControlState(
     val isOverlayLocked: Boolean = false,
     val isRecording: Boolean = false,
     val recordingStartedAtMillis: Long? = null,
+    val pinnedPackage: String? = null,
 )

@@ -30,6 +30,7 @@ class OverlayManager(
     private val telemetryRepository: TelemetryRepository,
     private val settingsRepository: SettingsRepository,
     private val onToggleRecording: () -> Unit = {},
+    private val onTogglePin: () -> Unit = {},
     private val onLockOverlay: () -> Unit = {},
     private val onCloseOverlay: () -> Unit = {},
 ) {
@@ -82,6 +83,10 @@ class OverlayManager(
                     0L
                 }
 
+                val selfPackageName = context.packageName
+                val canPinCurrentApp = !telemetry.foregroundApp.isNullOrBlank() &&
+                    telemetry.foregroundApp != selfPackageName
+
                 OverlayHud(
                     fps = telemetry.fps,
                     onePercentLowFps = telemetry.onePercentLowFps,
@@ -90,6 +95,9 @@ class OverlayManager(
                     isCharging = telemetry.isCharging,
                     batteryPercent = telemetry.batteryPercent,
                     foregroundApp = telemetry.foregroundApp,
+                    pinnedPackage = controls.pinnedPackage,
+                    isPinnedTargetOnScreen = telemetry.isPinnedTargetOnScreen,
+                    canPinCurrentApp = canPinCurrentApp,
                     isRecording = controls.isRecording,
                     recordingElapsedMillis = elapsedMillis,
                     isLocked = controls.isOverlayLocked,
@@ -104,6 +112,7 @@ class OverlayManager(
                         isExpandedState.value = !isExpandedState.value
                     },
                     onToggleRecording = onToggleRecording,
+                    onTogglePin = onTogglePin,
                     onLockOverlay = onLockOverlay,
                     onCloseOverlay = onCloseOverlay,
                 )

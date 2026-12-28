@@ -1,6 +1,7 @@
 package com.example.devicemonitorv2.ui.dashboard
 
 import com.example.devicemonitorv2.domain.model.DeviceHardwareInfo
+import com.example.devicemonitorv2.domain.model.InstalledAppInfo
 import com.example.devicemonitorv2.domain.model.MonitoringControlState
 import com.example.devicemonitorv2.domain.model.ShizukuState
 import com.example.devicemonitorv2.domain.model.SystemResources
@@ -18,4 +19,6 @@ data class DashboardUiState(
     val samplingIntervalMillis: Long = 1_000L,
     val autoRecordArmedCount: Int = 0,
     val recordingElapsedMillis: Long = 0L,
+    val installedApps: List<InstalledAppInfo> = emptyList(),
+    val isLoadingApps: Boolean = false,
 )

@@ -81,6 +81,7 @@ fun DeviceMonitorApp(
     onToggleOverlay: () -> Unit,
     onToggleOverlayLock: () -> Unit,
     onToggleRecording: () -> Unit,
+    onSelectPinnedApp: (String?) -> Unit,
     onSyncAutomation: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
 ) {
@@ -151,6 +152,7 @@ fun DeviceMonitorApp(
                         telemetryRepository = appContainer.telemetryRepository,
                         settingsRepository = appContainer.settingsRepository,
                         deviceInfoDataSource = appContainer.deviceInfoDataSource,
+                        installedAppsDataSource = appContainer.installedAppsDataSource,
                     ),
                 )
                 DashboardRoute(
@@ -158,6 +160,7 @@ fun DeviceMonitorApp(
                     onToggleOverlay = onToggleOverlay,
                     onToggleOverlayLock = onToggleOverlayLock,
                     onToggleRecording = onToggleRecording,
+                    onSelectPinnedApp = onSelectPinnedApp,
                     onRequestShizukuPermission = onRequestShizukuPermission,
                     modifier = Modifier.padding(innerPadding),
                 )

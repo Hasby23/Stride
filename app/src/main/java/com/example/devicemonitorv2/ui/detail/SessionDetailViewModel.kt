@@ -5,9 +5,11 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.devicemonitorv2.data.local.computeSessionOnePercentLowFps
 import com.example.devicemonitorv2.data.repository.SessionRepository
 import com.example.devicemonitorv2.data.repository.SettingsRepository
 import com.example.devicemonitorv2.domain.model.RecordingSessionDetail
+import com.example.devicemonitorv2.domain.model.SessionSummary
 import com.example.devicemonitorv2.domain.model.TelemetrySample
 import com.example.devicemonitorv2.domain.model.TemperatureUnit
 import com.example.devicemonitorv2.ui.components.TelemetryFormatters
@@ -66,10 +68,160 @@ class SessionDetailViewModel(
             temperatureUnit: TemperatureUnit = TemperatureUnit.CELSIUS,
         ): SessionDetailUiState.Content {
             val samples = detail.samples.sortedBy { it.timestampMillis }
-            val fpsRaw = ArrayList<Float>(samples.size)
-            val powerRaw = ArrayList<Float>(samples.size)
-            val tempDisplayRaw = ArrayList<Float>(samples.size)
-            val batteryRaw = ArrayList<Float>(samples.size)
+            val built = buildSeriesForSamples(
+                orderedSamples = samples,
+                temperatureUnit = temperatureUnit,
+                durationMillis = detail.summary.durationMillis,
+                summaryOverride = detail.summary,
+            )
+
+            return SessionDetailUiState.Content(
+                summary = detail.summary,
+                samples = samples,
+                temperatureUnit = temperatureUnit,
+                fpsSeries = built.fpsSeries,
+                powerSeries = built.powerSeries,
+                temperatureSeries = built.temperatureSeries,
+                batterySeries = built.batterySeries,
+                xAxisLabels = built.xAxisLabels,
+                appBreakdown = detail.appBreakdown,
+            )
+        }
+
+        /**
+         * Builds per-app highlight ranges (on the full session timeline) and isolated metric series
+         * for [targetApp] when the user taps an entry in the Foreground Apps breakdown.
+         */
+        fun buildFilteredAppChartData(
+            content: SessionDetailUiState.Content,
+            targetApp: String,
+        ): FilteredAppChartData? {
+            val matchingSamples = content.samples.filter { sample ->
+                sample.foregroundApp.ifBlank { RecordingSessionDetail.UNKNOWN_APP } == targetApp
+            }
+            if (matchingSamples.isEmpty()) return null
+
+            val appStat = content.appBreakdown.firstOrNull { it.appName == targetApp }
+            val durationMillis = appStat?.durationMillis ?: if (matchingSamples.size >= 2) {
+                (matchingSamples.last().timestampMillis - matchingSamples.first().timestampMillis)
+                    .coerceAtLeast(0L)
+            } else {
+                0L
+            }
+
+            val built = buildSeriesForSamples(
+                orderedSamples = matchingSamples,
+                temperatureUnit = content.temperatureUnit,
+                durationMillis = durationMillis,
+                summaryOverride = null,
+            )
+            val highlightRanges = computeAppHighlightRanges(
+                samples = content.samples,
+                targetApp = targetApp,
+                startedAtMillis = content.summary.startedAtMillis,
+                durationMillis = content.summary.durationMillis,
+            )
+
+            return FilteredAppChartData(
+                appName = targetApp,
+                sampleCount = matchingSamples.size,
+                durationMillis = durationMillis,
+                samples = matchingSamples,
+                fpsSeries = built.fpsSeries,
+                powerSeries = built.powerSeries,
+                temperatureSeries = built.temperatureSeries,
+                batterySeries = built.batterySeries,
+                onePercentLowFps = built.onePercentLowFps,
+                xAxisLabels = built.xAxisLabels,
+                highlightRanges = highlightRanges,
+            )
+        }
+
+        /**
+         * Computes merged normalized `[0f..1f]` timeline ranges where [targetApp] was active,
+         * matching [RecordingSessionDetail.appBreakdown]'s midpoint transition boundaries.
+         */
+        fun computeAppHighlightRanges(
+            samples: List<TelemetrySample>,
+            targetApp: String,
+            startedAtMillis: Long,
+            durationMillis: Long,
+        ): List<ClosedFloatingPointRange<Float>> {
+            if (samples.isEmpty()) return emptyList()
+            if (samples.size == 1) {
+                val app = samples[0].foregroundApp.ifBlank { RecordingSessionDetail.UNKNOWN_APP }
+                return if (app == targetApp) listOf(0f..1f) else emptyList()
+            }
+
+            fun sampleFraction(index: Int): Float = if (durationMillis > 0L) {
+                ((samples[index].timestampMillis - startedAtMillis).toFloat() / durationMillis.toFloat())
+                    .coerceIn(0f, 1f)
+            } else {
+                index.toFloat() / samples.lastIndex.toFloat()
+            }
+
+            val ranges = mutableListOf<ClosedFloatingPointRange<Float>>()
+            var runStart: Float? = null
+            var runEnd = 0f
+
+            for (i in samples.indices) {
+                val app = samples[i].foregroundApp.ifBlank { RecordingSessionDetail.UNKNOWN_APP }
+                if (app == targetApp) {
+                    val left = if (i == 0) 0f else (sampleFraction(i - 1) + sampleFraction(i)) * 0.5f
+                    val right = if (i == samples.lastIndex) 1f else (sampleFraction(i) + sampleFraction(i + 1)) * 0.5f
+                    if (runStart == null) {
+                        runStart = left
+                        runEnd = right
+                    } else {
+                        runEnd = maxOf(runEnd, right)
+                    }
+                } else if (runStart != null) {
+                    ranges.add(expandMinVisibleSpan(runStart, runEnd))
+                    runStart = null
+                }
+            }
+
+            if (runStart != null) {
+                ranges.add(expandMinVisibleSpan(runStart, runEnd))
+            }
+
+            return ranges
+        }
+
+        private fun expandMinVisibleSpan(start: Float, end: Float): ClosedFloatingPointRange<Float> {
+            val s = start.coerceIn(0f, 1f)
+            val e = end.coerceIn(s, 1f)
+            if (e - s >= MIN_HIGHLIGHT_SPAN_FRACTION) return s..e
+            val mid = (s + e) * 0.5f
+            val half = MIN_HIGHLIGHT_SPAN_FRACTION * 0.5f
+            val expandedStart = (mid - half).coerceIn(0f, 1f - MIN_HIGHLIGHT_SPAN_FRACTION)
+            val expandedEnd = (expandedStart + MIN_HIGHLIGHT_SPAN_FRACTION).coerceIn(expandedStart, 1f)
+            return expandedStart..expandedEnd
+        }
+
+        private data class BuiltSeriesBundle(
+            val fpsSeries: ChartSeriesData,
+            val powerSeries: ChartSeriesData,
+            val temperatureSeries: ChartSeriesData,
+            val batterySeries: ChartSeriesData,
+            val onePercentLowFps: Int?,
+            val xAxisLabels: List<String>,
+        )
+
+        private fun buildSeriesForSamples(
+            orderedSamples: List<TelemetrySample>,
+            temperatureUnit: TemperatureUnit,
+            durationMillis: Long,
+            summaryOverride: SessionSummary?,
+        ): BuiltSeriesBundle {
+            val fpsRaw = ArrayList<Float>(orderedSamples.size)
+            val powerRaw = ArrayList<Float>(orderedSamples.size)
+            val tempDisplayRaw = ArrayList<Float>(orderedSamples.size)
+            val batteryRaw = ArrayList<Float>(orderedSamples.size)
+
+            var fpsSum = 0L
+            var fpsMin = Int.MAX_VALUE
+            var fpsMax = Int.MIN_VALUE
 
             var powerSum = 0.0
             var powerMin = Float.POSITIVE_INFINITY
@@ -85,9 +237,12 @@ class SessionDetailViewModel(
             var batteryMin = Int.MAX_VALUE
             var batteryMax = Int.MIN_VALUE
 
-            for (i in samples.indices) {
-                val sample = samples[i]
+            for (i in orderedSamples.indices) {
+                val sample = orderedSamples[i]
                 fpsRaw.add(sample.fps.toFloat())
+                fpsSum += sample.fps
+                if (sample.fps < fpsMin) fpsMin = sample.fps
+                if (sample.fps > fpsMax) fpsMax = sample.fps
 
                 val power = sample.powerWatts?.takeIf { it.isFinite() && it >= 0f }
                 if (power != null) {
@@ -117,13 +272,23 @@ class SessionDetailViewModel(
                 }
             }
 
+            val hasFps = orderedSamples.isNotEmpty()
+            val resolvedMinFps = summaryOverride?.minFps ?: if (hasFps) fpsMin else 0
+            val resolvedAvgFps = summaryOverride?.avgFps ?: if (hasFps) fpsSum.toFloat() / orderedSamples.size else 0f
+            val resolvedMaxFps = summaryOverride?.maxFps ?: if (hasFps) fpsMax else 0
+            val resolvedOnePercentLow = summaryOverride?.onePercentLowFps ?: if (hasFps) {
+                computeSessionOnePercentLowFps(orderedSamples, resolvedAvgFps).takeIf { it > 0 }
+            } else {
+                null
+            }
+
             val fpsSeries = ChartSeriesData(
                 points = downsampleMinMax(fpsRaw),
-                minLabel = "${detail.summary.minFps}",
-                avgLabel = String.format(Locale.US, "%.1f", detail.summary.avgFps),
-                maxLabel = "${detail.summary.maxFps}",
+                minLabel = if (hasFps) "$resolvedMinFps" else "--",
+                avgLabel = if (hasFps) String.format(Locale.US, "%.1f", resolvedAvgFps) else "--",
+                maxLabel = if (hasFps) "$resolvedMaxFps" else "--",
                 minY = 0f,
-                maxY = niceFpsAxisMax(detail.summary.maxFps),
+                maxY = niceFpsAxisMax(resolvedMaxFps),
             )
 
             val hasPower = powerRaw.isNotEmpty()
@@ -136,11 +301,11 @@ class SessionDetailViewModel(
                 points = downsampleMinMax(powerRaw),
                 minLabel = TelemetryFormatters.formatPowerWatts(powerMin.takeIf { hasPower }),
                 avgLabel = TelemetryFormatters.formatPowerWatts(
-                    detail.summary.avgPowerWatts
+                    summaryOverride?.avgPowerWatts
                         ?: if (hasPower) (powerSum / powerRaw.size).toFloat() else null,
                 ),
                 maxLabel = TelemetryFormatters.formatPowerWatts(
-                    detail.summary.peakPowerWatts ?: powerMax.takeIf { hasPower },
+                    summaryOverride?.peakPowerWatts ?: powerMax.takeIf { hasPower },
                 ),
                 minY = 0f,
                 maxY = powerAxisMax,
@@ -158,7 +323,7 @@ class SessionDetailViewModel(
             val temperatureSeries = ChartSeriesData(
                 points = downsampleMinMax(tempDisplayRaw),
                 minLabel = TelemetryFormatters.formatTemperature(
-                    detail.summary.minTempCelsius ?: tempCelsiusMin.takeIf { hasTemp },
+                    summaryOverride?.minTempCelsius ?: tempCelsiusMin.takeIf { hasTemp },
                     temperatureUnit,
                 ),
                 avgLabel = TelemetryFormatters.formatTemperature(
@@ -166,7 +331,7 @@ class SessionDetailViewModel(
                     temperatureUnit,
                 ),
                 maxLabel = TelemetryFormatters.formatTemperature(
-                    detail.summary.maxTempCelsius ?: tempCelsiusMax.takeIf { hasTemp },
+                    summaryOverride?.maxTempCelsius ?: tempCelsiusMax.takeIf { hasTemp },
                     temperatureUnit,
                 ),
                 minY = tempAxisMin,
@@ -189,32 +354,46 @@ class SessionDetailViewModel(
                 maxY = 100f,
             )
 
-            val durationMs = detail.summary.durationMillis
             val xAxisLabels = when {
-                durationMs >= 2_000L -> listOf(
+                durationMillis >= 2_000L -> listOf(
                     "0s",
-                    TelemetryFormatters.formatDuration(durationMs / 2L),
-                    TelemetryFormatters.formatDuration(durationMs),
+                    TelemetryFormatters.formatDuration(durationMillis / 2L),
+                    TelemetryFormatters.formatDuration(durationMillis),
                 )
-                durationMs > 0L -> listOf(
+                durationMillis > 0L -> listOf(
                     "0s",
-                    TelemetryFormatters.formatDuration(durationMs),
+                    TelemetryFormatters.formatDuration(durationMillis),
                 )
                 else -> emptyList()
             }
 
-            return SessionDetailUiState.Content(
-                summary = detail.summary,
-                samples = samples,
-                temperatureUnit = temperatureUnit,
+            return BuiltSeriesBundle(
                 fpsSeries = fpsSeries,
                 powerSeries = powerSeries,
                 temperatureSeries = temperatureSeries,
                 batterySeries = batterySeries,
+                onePercentLowFps = resolvedOnePercentLow,
                 xAxisLabels = xAxisLabels,
-                appBreakdown = detail.appBreakdown,
             )
         }
+
+        /**
+         * Maps a normalized scrub [fraction] (`0f..1f`) by sample index (used in isolated
+         * single-app chart mode where samples may span disjoint visits to the same app).
+         */
+        fun findSampleAtIndexFraction(
+            samples: List<TelemetrySample>,
+            fraction: Float,
+        ): TelemetrySample? {
+            if (samples.isEmpty()) return null
+            if (samples.size == 1) return samples[0]
+            val index = (fraction.coerceIn(0f, 1f) * samples.lastIndex)
+                .roundToInt()
+                .coerceIn(0, samples.lastIndex)
+            return samples[index]
+        }
+
+        private const val MIN_HIGHLIGHT_SPAN_FRACTION = 0.008f
 
         /**
          * Finds the raw [TelemetrySample] closest to a normalized horizontal scrub [fraction]
