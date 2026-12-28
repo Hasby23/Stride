@@ -1,0 +1,211 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 4,
+    "identityHash": "af6907b530a48553f095388658109278",
+    "entities": [
+      {
+        "tableName": "recording_sessions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `startedAtMillis` INTEGER NOT NULL, `endedAtMillis` INTEGER NOT NULL, `sampleCount` INTEGER NOT NULL, `avgFps` REAL NOT NULL, `minFps` INTEGER NOT NULL, `maxFps` INTEGER NOT NULL, `minTempCelsius` REAL, `maxTempCelsius` REAL, `startBatteryPercent` INTEGER, `endBatteryPercent` INTEGER, `primaryApp` TEXT NOT NULL, `isInProgress` INTEGER NOT NULL DEFAULT 0, `onePercentLowFps` INTEGER, `avgFrameTimeMs` REAL, `avgPowerWatts` REAL, `peakPowerWatts` REAL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "startedAtMillis",
+            "columnName": "startedAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "endedAtMillis",
+            "columnName": "endedAtMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sampleCount",
+            "columnName": "sampleCount",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "avgFps",
+            "columnName": "avgFps",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "minFps",
+            "columnName": "minFps",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "maxFps",
+            "columnName": "maxFps",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "minTempCelsius",
+            "columnName": "minTempCelsius",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "maxTempCelsius",
+            "columnName": "maxTempCelsius",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "startBatteryPercent",
+            "columnName": "startBatteryPercent",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "endBatteryPercent",
+            "columnName": "endBatteryPercent",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "primaryApp",
+            "columnName": "primaryApp",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isInProgress",
+            "columnName": "isInProgress",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          },
+          {
+            "fieldPath": "onePercentLowFps",
+            "columnName": "onePercentLowFps",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "avgFrameTimeMs",
+            "columnName": "avgFrameTimeMs",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "avgPowerWatts",
+            "columnName": "avgPowerWatts",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "peakPowerWatts",
+            "columnName": "peakPowerWatts",
+            "affinity": "REAL"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        }
+      },
+      {
+        "tableName": "telemetry_samples",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `sessionId` INTEGER NOT NULL, `timestampMillis` INTEGER NOT NULL, `fps` INTEGER NOT NULL, `batteryPercent` INTEGER, `batteryTempCelsius` REAL, `foregroundApp` TEXT NOT NULL, `frameTimeMs` REAL, `onePercentLowFps` INTEGER, `powerWatts` REAL, FOREIGN KEY(`sessionId`) REFERENCES `recording_sessions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sessionId",
+            "columnName": "sessionId",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "timestampMillis",
+            "columnName": "timestampMillis",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "fps",
+            "columnName": "fps",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "batteryPercent",
+            "columnName": "batteryPercent",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "batteryTempCelsius",
+            "columnName": "batteryTempCelsius",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "foregroundApp",
+            "columnName": "foregroundApp",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "frameTimeMs",
+            "columnName": "frameTimeMs",
+            "affinity": "REAL"
+          },
+          {
+            "fieldPath": "onePercentLowFps",
+            "columnName": "onePercentLowFps",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "powerWatts",
+            "columnName": "powerWatts",
+            "affinity": "REAL"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_telemetry_samples_sessionId",
+            "unique": false,
+            "columnNames": [
+              "sessionId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_telemetry_samples_sessionId` ON `${TABLE_NAME}` (`sessionId`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "recording_sessions",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "sessionId"
+            ],
+            "referencedColumns": [
+              "id"
+            ]
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'af6907b530a48553f095388658109278')"
+    ]
+  }
+}

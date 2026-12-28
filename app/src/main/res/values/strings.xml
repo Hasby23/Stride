@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Stride</string>
+    <string name="tile_hud_label">Stride HUD</string>
+    <string name="tile_record_label">Record FPS</string>
+</resources>

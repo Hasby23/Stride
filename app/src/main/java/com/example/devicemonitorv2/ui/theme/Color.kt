@@ -1,0 +1,86 @@
+package com.example.devicemonitorv2.ui.theme
+
+import androidx.compose.ui.graphics.Color
+
+// Brand & Surface Palette — Light (Alabaster + Emerald Stride)
+val LightPrimary = Color(0xFF059669)
+val LightOnPrimary = Color(0xFFFFFFFF)
+val LightPrimaryContainer = Color(0xFFD1FAE5)
+val LightOnPrimaryContainer = Color(0xFF022C22)
+
+val LightSecondary = Color(0xFF475569)
+val LightOnSecondary = Color(0xFFFFFFFF)
+val LightSecondaryContainer = Color(0xFFE2E8F0)
+val LightOnSecondaryContainer = Color(0xFF0F172A)
+
+val LightTertiary = Color(0xFF0284C7)
+val LightOnTertiary = Color(0xFFFFFFFF)
+val LightTertiaryContainer = Color(0xFFE0F2FE)
+val LightOnTertiaryContainer = Color(0xFF082F49)
+
+val LightBackground = Color(0xFFF7F9FA)
+val LightOnBackground = Color(0xFF0F1419)
+val LightSurface = Color(0xFFF7F9FA)
+val LightOnSurface = Color(0xFF0F1419)
+val LightSurfaceVariant = Color(0xFFE5EBEF)
+val LightOnSurfaceVariant = Color(0xFF52606D)
+val LightSurfaceContainerLow = Color(0xFFFFFFFF)
+val LightSurfaceContainer = Color(0xFFFFFFFF)
+val LightSurfaceContainerHigh = Color(0xFFEEF2F5)
+val LightOutline = Color(0xFF94A3B8)
+val LightOutlineVariant = Color(0xFFDCE3E8)
+
+val LightError = Color(0xFFDC2626)
+val LightOnError = Color(0xFFFFFFFF)
+val LightErrorContainer = Color(0xFFFEE2E2)
+val LightOnErrorContainer = Color(0xFF450A0A)
+
+// Brand & Surface Palette — Dark (Obsidian + Mint Stride)
+val DarkPrimary = Color(0xFF34D399)
+val DarkOnPrimary = Color(0xFF022C22)
+val DarkPrimaryContainer = Color(0xFF064E3B)
+val DarkOnPrimaryContainer = Color(0xFFA7F3D0)
+
+val DarkSecondary = Color(0xFFCBD5E1)
+val DarkOnSecondary = Color(0xFF1E293B)
+val DarkSecondaryContainer = Color(0xFF232C35)
+val DarkOnSecondaryContainer = Color(0xFFE2E8F0)
+
+val DarkTertiary = Color(0xFF38BDF8)
+val DarkOnTertiary = Color(0xFF082F49)
+val DarkTertiaryContainer = Color(0xFF0C4A6E)
+val DarkOnTertiaryContainer = Color(0xFFBAE6FD)
+
+val DarkBackground = Color(0xFF0B0E11)
+val DarkOnBackground = Color(0xFFF1F5F9)
+val DarkSurface = Color(0xFF0B0E11)
+val DarkOnSurface = Color(0xFFF1F5F9)
+val DarkSurfaceVariant = Color(0xFF242D35)
+val DarkOnSurfaceVariant = Color(0xFF94A3B8)
+val DarkSurfaceContainerLow = Color(0xFF10151A)
+val DarkSurfaceContainer = Color(0xFF141A20)
+val DarkSurfaceContainerHigh = Color(0xFF1C242C)
+val DarkOutline = Color(0xFF64748B)
+val DarkOutlineVariant = Color(0xFF242E38)
+
+val DarkError = Color(0xFFF87171)
+val DarkOnError = Color(0xFF450A0A)
+val DarkErrorContainer = Color(0xFF7F1D1D)
+val DarkOnErrorContainer = Color(0xFFFEE2E2)
+
+// Semantic Telemetry Colors
+val LightTelemetryGood = Color(0xFF059669)
+val LightTelemetryWarn = Color(0xFFD97706)
+val LightTelemetryCritical = Color(0xFFDC2626)
+val LightTelemetryThermal = Color(0xFFEA580C)
+val LightTelemetryBattery = Color(0xFF0284C7)
+val LightTelemetryPower = Color(0xFF7C3AED)
+val LightTelemetryFrameTime = Color(0xFF0D9488)
+
+val DarkTelemetryGood = Color(0xFF34D399)
+val DarkTelemetryWarn = Color(0xFFFBBF24)
+val DarkTelemetryCritical = Color(0xFFF87171)
+val DarkTelemetryThermal = Color(0xFFFB923C)
+val DarkTelemetryBattery = Color(0xFF38BDF8)
+val DarkTelemetryPower = Color(0xFFA78BFA)
+val DarkTelemetryFrameTime = Color(0xFF2DD4BF)

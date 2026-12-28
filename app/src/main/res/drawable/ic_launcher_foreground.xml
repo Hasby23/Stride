@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Minimal forward-leaning Stride cadence bars (centered inside adaptive safe zone) -->
+    <!-- Bar 1: baseline beat -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M35.5,70.5 L40.5,52.5"
+        android:strokeWidth="7.4"
+        android:strokeLineCap="round"
+        android:strokeColor="#66CBD5E1" />
+
+    <!-- Bar 2: steady pace -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M49.5,70.5 L56.5,44.5"
+        android:strokeWidth="7.4"
+        android:strokeLineCap="round"
+        android:strokeColor="#FFF1F5F9" />
+
+    <!-- Bar 3: peak stride -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M63.5,70.5 L72.5,37.5"
+        android:strokeWidth="7.4"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="63.5"
+                android:startY="70.5"
+                android:endX="72.5"
+                android:endY="37.5"
+                android:type="linear">
+                <item
+                    android:color="#FF10B981"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FF34D399"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

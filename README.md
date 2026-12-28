@@ -1,0 +1,94 @@
+# Stride
+
+**Stride** is a minimal, native Android app for real-time frame-rate cadence monitoring, 1% low FPS analysis, battery power & thermal telemetry, background session recording, and a floating HUD overlay.
+
+Built with modern Android architecture guidelines (**Guide to App Architecture**): **Jetpack Compose**, **Material 3**, **Navigation Compose**, **Unidirectional Data Flow (UDF)**, **Manual DI (`AppContainer`)**, **Normalized Room Database**, **Foreground Service (`specialUse`)**, and **Shizuku API**.
+
+---
+
+## Key Features
+
+- **Streamlined Live Dashboard**: Hero FPS card with a live sparkline chart, display refresh rate (`Hz`) badge, foreground app indicator, and integrated **Show/Hide HUD**, **Lock**, and **Record/Stop** controls above the fold—paired with **1% Low FPS**, **Power Draw (W / mA)**, **Battery**, **Temperature (`°C` / `°F`)**, live alert banners, Shizuku status strip, and RAM/storage meters.
+- **Multi-Tier FPS & 1% Low Collection**:
+  - **Shizuku (`SurfaceComposerDataSource`)**: Connects directly to Android's `ISurfaceComposer` ("SurfaceFlinger") and `IWindowManager` ("window") binders via `ShizukuBinderWrapper` with a 4-tier strategy:
+    1. Direct `ISurfaceComposer` page-flip counter (`transact(1013)`) when permitted.
+    2. Direct Binder `DUMP_TRANSACTION` nanosecond presentation timestamps (`SurfaceFlinger --list` + `--latency <layer>` and `window displays`), including `parentId` tree traversal to discover reparented child `[BBQ]` / `SurfaceControl` video layers (e.g., TikTok's `TTPS-Player` layers) while excluding IME and system chrome.
+    3. Direct Binder `DUMP_TRANSACTION` on `SurfaceFlinger --timestats` when no focused buffer layer is available.
+    4. Batched `Shizuku.newProcess` shell fallback (`dumpsys window displays` + `dumpsys SurfaceFlinger --timestats`) with concurrent stdout/stderr draining.
+  - **Choreographer Fallback**: Accurately measures local frame rate and 1% low FPS using monotonic frame timestamps when Shizuku is inactive.
+- **Interactive, Customizable & Lockable Floating HUD**: Compact Obsidian & Emerald Compose pill rendered over other apps via `WindowManager` with persisted drag position, customizable opacity/size/fields, alert pulse border, and smooth GPU-only tap-to-expand **Record/Stop**, **Lock (touch-through)**, and **Hide** controls.
+- **Quick Settings Tiles & Rich Notification Controls**: Dedicated **Stride HUD** and **Record FPS** Quick Settings tiles (`TileService`), plus contextual notification actions (**Record/Stop**, **Lock/Unlock HUD**, **Show HUD**, **Stop**).
+- **Settings & Smart Automation**: Dedicated **Settings** tab for theme (`System`/`Light`/`Dark`), temperature unit (`°C`/`°F`), sampling interval (`0.5s`/`1s`/`2s`), HUD customization with live preview, configurable **Thermal & FPS-Drop Alerts**, and **Auto-Record** for user-selected apps.
+- **Crash-Resilient Session Recording, Interactive Analytics & CSV Export**: Incrementally persists telemetry sample batches into a normalized Room database (`recording_sessions` + `telemetry_samples` v4 with cascade delete, schema export, and startup recovery for unfinished drafts) and provides touch-and-drag **chart scrubbing**, **dual-metric chart overlays** (FPS, Power, Temperature, Battery), timestamp-weighted foreground app duration breakdowns, and **CSV Share / Save** (`stride_*.csv`).
+
+See [HANDOFF.md](HANDOFF.md) for a full feature and implementation walkthrough.
+
+---
+
+## Architecture
+
+Application ID: `com.stride.monitor` (installs cleanly alongside legacy Device Monitor builds).
+
+```
+com.example.devicemonitorv2/
+├── DeviceMonitorApplication.kt          # Application entry point owning AppContainer
+├── MainActivity.kt                      # Edge-to-edge Activity hosting NavHost, lifecycle hooks & permissions
+├── di/
+│   └── AppContainer.kt                  # Application-scoped Dependency Injection container
+├── domain/
+│   ├── export/
+│   │   └── SessionCsvExporter.kt        # RFC-4180 CSV exporter (stride_*.csv) & filename generator
+│   └── model/
+│       ├── DeviceInfo.kt                # Hardware specs & RAM/storage models
+│       ├── TelemetrySnapshot.kt         # Live telemetry, frame timing, power, alerts, Shizuku & control states
+│       ├── UserSettings.kt              # Theme, units, sampling interval, HUD style, alerts & auto-record rules
+│       └── RecordingSession.kt          # Session summary, samples & timestamp-based app usage breakdown
+├── data/
+│   ├── local/
+│   │   ├── AppDatabase.kt               # Room database (v4, MIGRATION_2_3 & MIGRATION_3_4, exported schemas)
+│   │   ├── SessionDao.kt                # Transactional DAO for drafts, batches, recovery & sessions
+│   │   └── SessionEntities.kt           # Normalized Room entities + domain mappers & 1% low/power aggregation
+│   ├── source/
+│   │   ├── BatteryDataSource.kt         # Battery level, temp, voltage & normalized power (W/mA) reader
+│   │   ├── DeviceInfoDataSource.kt      # Hardware, StatFs & ActivityManager reader
+│   │   ├── InstalledAppsDataSource.kt   # Launchable app discovery for Auto-Record picker
+│   │   ├── ShizukuDataSource.kt         # Shizuku lifecycle, permissions & cancellable command runner
+│   │   ├── ProcessStreams.kt            # Concurrent stdout/stderr pipe drainer with abort-on-cancel
+│   │   ├── SerializedWorkRunner.kt      # Non-overlapping lock & deferred reset for blocking IPC work
+│   │   ├── SurfaceComposerDataSource.kt # 4-tier ISurfaceComposer / Binder / shell FPS & timing sampler
+│   │   └── SurfaceFlingerParser.kt      # Focused window, --list node tree, --latency (1% low) & --timestats parser
+│   └── repository/
+│       ├── TelemetryRepository.kt       # Reactive StateFlows for live metrics, alerts & controls (incl. HUD lock)
+│       ├── SettingsRepository.kt        # SharedPreferences-backed StateFlow<UserSettings>
+│       └── SessionRepository.kt         # Room-backed session persistence, recovery & aggregation
+├── service/
+│   ├── MonitoringService.kt             # Foreground Service (specialUse), notification actions & tile sync
+│   ├── IncrementalSessionRecorder.kt    # FIFO-serialized incremental batch flusher & crash recovery
+│   ├── TelemetryAlertEvaluator.kt       # Thermal & FPS-drop hysteresis/debounce/cooldown evaluator
+│   ├── AutoRecordController.kt          # Foreground-app auto-record state machine
+│   ├── overlay/
+│   │   ├── OverlayManager.kt            # WindowManager host with saved position, tap/drag split & touch-through lock
+│   │   ├── OverlayHud.kt                # Minimal Stride floating HUD with tap-to-expand quick controls
+│   │   └── OverlayLifecycleOwner.kt     # Custom Lifecycle/SavedState/ViewModelStore owner
+│   └── tile/
+│       ├── OverlayTileService.kt        # Quick Settings tile toggling the Stride HUD overlay
+│       └── RecordingTileService.kt      # Quick Settings tile toggling telemetry session recording
+└── ui/
+    ├── navigation/DeviceMonitorApp.kt   # Navigation Compose graph (Live / History / Settings) & Material 3 Scaffold
+    ├── dashboard/                       # Streamlined Live dashboard (Hero FPS + integrated controls)
+    ├── history/                         # HistoryScreen, HistoryViewModel, HistoryUiState
+    ├── detail/                          # SessionDetailScreen (scrubbing, dual overlay, CSV export) & ViewModel
+    ├── settings/                        # SettingsScreen (preferences, live HUD preview, app picker) & ViewModel
+    ├── components/                      # Scrubbable dual-axis TelemetryLineChart & formatters
+    └── theme/                           # Stride Alabaster/Emerald & Obsidian/Mint color schemes & typography
+```
+
+---
+
+## Building & Testing
+
+```bash
+./gradlew :app:assembleDebug
+./gradlew :app:testDebugUnitTest
+./gradlew :app:assembleRelease
+```
