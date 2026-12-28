@@ -19,7 +19,7 @@ val hasReleaseSigning = listOf("storeFile", "storePassword", "keyAlias", "keyPas
 }
 
 android {
-    namespace = "com.example.devicemonitorv2"
+    namespace = "com.stride.monitor"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

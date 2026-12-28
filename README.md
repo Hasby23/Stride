@@ -29,8 +29,8 @@ Built with modern Android architecture guidelines (**Guide to App Architecture**
 Application ID: `com.stride.monitor` (installs cleanly alongside legacy Device Monitor builds).
 
 ```
-com.example.devicemonitorv2/
-├── DeviceMonitorApplication.kt          # Application entry point owning AppContainer
+com.stride.monitor/
+├── StrideApplication.kt                 # Application entry point owning AppContainer
 ├── MainActivity.kt                      # Edge-to-edge Activity hosting NavHost, lifecycle hooks & permissions
 ├── di/
 │   └── AppContainer.kt                  # Application-scoped Dependency Injection container
@@ -73,7 +73,7 @@ com.example.devicemonitorv2/
 │       ├── OverlayTileService.kt        # Quick Settings tile toggling the Stride HUD overlay
 │       └── RecordingTileService.kt      # Quick Settings tile toggling telemetry session recording
 └── ui/
-    ├── navigation/DeviceMonitorApp.kt   # Navigation Compose graph (Live / History / Settings) & Material 3 Scaffold
+    ├── navigation/StrideApp.kt          # Navigation Compose graph (Live / History / Settings) & Material 3 Scaffold
     ├── dashboard/                       # Streamlined Live dashboard (Hero FPS + integrated controls)
     ├── history/                         # HistoryScreen, HistoryViewModel, HistoryUiState
     ├── detail/                          # SessionDetailScreen (scrubbing, dual overlay, CSV export) & ViewModel
