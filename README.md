@@ -21,8 +21,6 @@ Built with modern Android architecture guidelines (**Guide to App Architecture**
 - **Settings & Smart Automation**: Dedicated **Settings** tab for theme (`System`/`Light`/`Dark`), temperature unit (`°C`/`°F`), sampling interval (`0.5s`/`1s`/`2s`), HUD customization with live preview, configurable **Thermal & FPS-Drop Alerts**, and **Auto-Record** for user-selected apps.
 - **Crash-Resilient Session Recording, Interactive Analytics & CSV Export**: Incrementally persists telemetry sample batches into a normalized Room database (`recording_sessions` + `telemetry_samples` v4 with cascade delete, schema export, and startup recovery for unfinished drafts) and provides touch-and-drag **chart scrubbing**, **dual-metric chart overlays** (FPS, Power, Temperature, Battery), timestamp-weighted foreground app duration breakdowns, and **CSV Share / Save** (`stride_*.csv`).
 
-See [HANDOFF.md](HANDOFF.md) for a full feature and implementation walkthrough.
-
 ---
 
 ## Architecture
