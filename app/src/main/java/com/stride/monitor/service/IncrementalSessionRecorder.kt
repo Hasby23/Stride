@@ -112,9 +112,12 @@ class IncrementalSessionRecorder(
         ) {
             val sessionId = recording.persistedSessionId
             if (sessionId != null) {
-                sessionRepository.finalizeSession(sessionId, trailingSamples)
-                if (activePersistedSessionId == sessionId) {
-                    activePersistedSessionId = null
+                try {
+                    sessionRepository.finalizeSession(sessionId, trailingSamples)
+                } finally {
+                    if (activePersistedSessionId == sessionId) {
+                        activePersistedSessionId = null
+                    }
                 }
             } else if (trailingSamples.isNotEmpty()) {
                 sessionRepository.saveSession(trailingSamples)

@@ -5,13 +5,19 @@ import com.stride.monitor.data.repository.SessionRepository
 import com.stride.monitor.domain.model.RecordingSessionDetail
 import com.stride.monitor.domain.model.SessionSummary
 import com.stride.monitor.domain.model.TelemetrySample
+import com.stride.monitor.domain.model.sortedByTimestampIfNeeded
+import com.stride.monitor.ui.detail.SessionDetailUiState
+import com.stride.monitor.ui.detail.SessionDetailViewModel
+import com.stride.monitor.ui.history.HistorySortOption
 import com.stride.monitor.ui.history.HistoryUiState
 import com.stride.monitor.ui.history.HistoryViewModel
+import com.stride.monitor.ui.history.computeVisiblePageNumbers
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -22,7 +28,9 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -113,12 +121,8 @@ class SessionAndViewModelTest {
         val fakeRepo = FakeSessionRepository()
         val viewModel = HistoryViewModel(fakeRepo)
 
-        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
-            viewModel.uiState.collect()
-        }
-
-        advanceUntilIdle()
-        assertEquals(HistoryUiState.Empty, viewModel.uiState.value)
+        val initialEmpty = viewModel.uiState.first { it is HistoryUiState.Empty }
+        assertEquals(HistoryUiState.Empty, initialEmpty)
 
         val sessionId = fakeRepo.saveSession(
             listOf(
@@ -126,17 +130,200 @@ class SessionAndViewModelTest {
                 TelemetrySample(2_000L, 58, 90, 35.5f, "com.example.app"),
             ),
         )!!
-        advanceUntilIdle()
 
-        val contentState = viewModel.uiState.value
-        assertTrue(contentState is HistoryUiState.Content)
-        assertEquals(1, (contentState as HistoryUiState.Content).sessions.size)
+        val contentState = viewModel.uiState.first { it is HistoryUiState.Content } as HistoryUiState.Content
+        assertEquals(1, contentState.pageSessions.size)
+        assertEquals(1, contentState.totalSessionCount)
 
         viewModel.deleteSession(sessionId)
-        advanceUntilIdle()
-        assertEquals(HistoryUiState.Empty, viewModel.uiState.value)
+        val afterDelete = viewModel.uiState.first { it is HistoryUiState.Empty }
+        assertEquals(HistoryUiState.Empty, afterDelete)
+    }
+
+    @Test
+    fun historyViewModel_reactsToPageSizeSettingAndResetsToPageOne() = runTest {
+        val fakeRepo = FakeSessionRepository()
+        repeat(15) { idx ->
+            val t = (idx + 1) * 10_000L
+            fakeRepo.saveSession(
+                listOf(
+                    TelemetrySample(t, 60, 90, 35.0f, "com.example.app"),
+                    TelemetrySample(t + 1_000L, 58, 90, 35.2f, "com.example.app"),
+                ),
+            )
+        }
+        val pageSizeFlow = MutableStateFlow(5)
+        val viewModel = HistoryViewModel(
+            sessionRepository = fakeRepo,
+            pageSizeFlow = pageSizeFlow,
+        )
+
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            viewModel.uiState.collect {}
+        }
+
+        val initial = viewModel.uiState.first { it is HistoryUiState.Content } as HistoryUiState.Content
+        assertEquals(5, initial.pageSize)
+        assertEquals(3, initial.totalPages)
+        assertEquals(1, initial.currentPage)
+        assertEquals(5, initial.pageSessions.size)
+
+        // Jump to page 3 under pageSize = 5.
+        viewModel.goToPage(3)
+        val page3 = viewModel.uiState.first {
+            it is HistoryUiState.Content && it.currentPage == 3
+        } as HistoryUiState.Content
+        assertEquals(11, page3.pageStartIndex)
+        assertEquals(15, page3.pageEndIndex)
+
+        // Change page size to 10 -> re-paginates to 2 pages and resets to page 1.
+        pageSizeFlow.value = 10
+        val resized = viewModel.uiState.first {
+            it is HistoryUiState.Content && it.pageSize == 10
+        } as HistoryUiState.Content
+        assertEquals(2, resized.totalPages)
+        assertEquals(1, resized.currentPage)
+        assertEquals(10, resized.pageSessions.size)
+
+        // Switching back to 5 stays on page 1 instead of jumping back to old page 3.
+        pageSizeFlow.value = 5
+        val switchedBack = viewModel.uiState.first {
+            it is HistoryUiState.Content && it.pageSize == 5
+        } as HistoryUiState.Content
+        assertEquals(3, switchedBack.totalPages)
+        assertEquals(1, switchedBack.currentPage)
 
         collectJob.cancel()
+    }
+
+    @Test
+    fun historyViewModel_preLoadGoToPageStillResetsWhenPageSizeChanges() = runTest {
+        val fakeRepo = FakeSessionRepository()
+        repeat(15) { idx ->
+            val t = (idx + 1) * 10_000L
+            fakeRepo.saveSession(
+                listOf(
+                    TelemetrySample(t, 60, 90, 35.0f, "com.example.app"),
+                    TelemetrySample(t + 1_000L, 58, 90, 35.2f, "com.example.app"),
+                ),
+            )
+        }
+        val pageSizeFlow = MutableStateFlow(5)
+        val viewModel = HistoryViewModel(
+            sessionRepository = fakeRepo,
+            pageSizeFlow = pageSizeFlow,
+        )
+
+        // Call goToPage(2) before the first Content emission completes.
+        viewModel.goToPage(2)
+
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            viewModel.uiState.collect {}
+        }
+
+        val initialPage2 = viewModel.uiState.first { it is HistoryUiState.Content } as HistoryUiState.Content
+        assertEquals(5, initialPage2.pageSize)
+        assertEquals(2, initialPage2.currentPage)
+
+        // Changing pageSize afterward still resets cleanly to page 1.
+        pageSizeFlow.value = 10
+        val resized = viewModel.uiState.first {
+            it is HistoryUiState.Content && it.pageSize == 10
+        } as HistoryUiState.Content
+        assertEquals(1, resized.currentPage)
+        assertEquals(2, resized.totalPages)
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun historyBuildUiState_filtersSortsPaginatesAndClampsCleanly() {
+        val sessions = (1..25).map { idx ->
+            val app = if (idx % 3 == 0) "com.app.beta" else "com.app.alpha"
+            val durationMs = idx * 60_000L
+            SessionSummary(
+                id = idx.toLong(),
+                startedAtMillis = idx * 1_000_000L,
+                endedAtMillis = idx * 1_000_000L + durationMs,
+                sampleCount = idx * 60,
+                avgFps = (61 - idx).toFloat(),
+                minFps = 30,
+                maxFps = 60,
+                minTempCelsius = 34f,
+                maxTempCelsius = 38f,
+                startBatteryPercent = 90,
+                endBatteryPercent = 85,
+                primaryApp = app,
+            )
+        }
+
+        // Default NEWEST, page 1 of 3 (10 per page)
+        val page1 = HistoryViewModel.buildHistoryUiState(
+            allSessions = sessions,
+            selectedAppFilter = null,
+            sortOption = HistorySortOption.NEWEST,
+            requestedPage = 1,
+            pageSize = 10,
+        ) as HistoryUiState.Content
+        assertEquals(25, page1.totalSessionCount)
+        assertEquals(3, page1.totalPages)
+        assertEquals(1, page1.currentPage)
+        assertEquals(1, page1.pageStartIndex)
+        assertEquals(10, page1.pageEndIndex)
+        assertEquals(25L, page1.pageSessions.first().id)
+
+        // Page 3 (last page) has the 5 oldest sessions; out-of-range page 99 clamps to 3.
+        val lastPage = HistoryViewModel.buildHistoryUiState(
+            allSessions = sessions,
+            selectedAppFilter = null,
+            sortOption = HistorySortOption.NEWEST,
+            requestedPage = 99,
+            pageSize = 10,
+        ) as HistoryUiState.Content
+        assertEquals(3, lastPage.currentPage)
+        assertEquals(5, lastPage.pageSessions.size)
+        assertEquals(21, lastPage.pageStartIndex)
+        assertEquals(25, lastPage.pageEndIndex)
+        assertEquals(1L, lastPage.pageSessions.last().id)
+
+        // Sort OLDEST puts id=1 first on page 1.
+        val oldest = HistoryViewModel.buildHistoryUiState(
+            allSessions = sessions,
+            selectedAppFilter = null,
+            sortOption = HistorySortOption.OLDEST,
+            requestedPage = 1,
+            pageSize = 10,
+        ) as HistoryUiState.Content
+        assertEquals(1L, oldest.pageSessions.first().id)
+
+        // Sort LONGEST puts id=25 first; LOWEST_FPS puts id=25 (36 FPS) first.
+        val longest = HistoryViewModel.buildHistoryUiState(
+            allSessions = sessions,
+            selectedAppFilter = null,
+            sortOption = HistorySortOption.LONGEST,
+            requestedPage = 1,
+            pageSize = 10,
+        ) as HistoryUiState.Content
+        assertEquals(25L, longest.pageSessions.first().id)
+
+        // Filter to com.app.beta (8 sessions: 3,6,9,12,15,18,21,24) -> 1 page of 8.
+        val betaOnly = HistoryViewModel.buildHistoryUiState(
+            allSessions = sessions,
+            selectedAppFilter = "com.app.beta",
+            sortOption = HistorySortOption.NEWEST,
+            requestedPage = 1,
+            pageSize = 10,
+        ) as HistoryUiState.Content
+        assertEquals(25, betaOnly.totalSessionCount)
+        assertEquals(8, betaOnly.filteredSessionCount)
+        assertEquals(1, betaOnly.totalPages)
+        assertTrue(betaOnly.pageSessions.all { it.primaryApp == "com.app.beta" })
+
+        // Visible page windowing stays centered and bounded at 5 entries.
+        assertEquals(listOf(1, 2, 3, 4, 5), computeVisiblePageNumbers(1, 10))
+        assertEquals(listOf(3, 4, 5, 6, 7), computeVisiblePageNumbers(5, 10))
+        assertEquals(listOf(6, 7, 8, 9, 10), computeVisiblePageNumbers(10, 10))
+        assertEquals(listOf(1, 2, 3), computeVisiblePageNumbers(2, 3))
     }
 
     @Test
@@ -205,6 +392,87 @@ class SessionAndViewModelTest {
         assertEquals(1, breakdown.single().sampleCount)
         assertEquals(0L, breakdown.single().durationMillis)
         assertEquals(1.0f, breakdown.single().fraction, 0.001f)
+    }
+
+    @Test
+    fun sessionDetailViewModel_toggleAppFilterComputesFilteredAppDataOffMain() = runTest {
+        val fakeRepo = FakeSessionRepository()
+        val sessionId = fakeRepo.saveSession(
+            listOf(
+                TelemetrySample(1_000L, 60, 90, 35.0f, "com.game.one"),
+                TelemetrySample(2_000L, 58, 90, 35.5f, "com.game.one"),
+                TelemetrySample(3_000L, 30, 89, 36.0f, "com.launcher"),
+            ),
+        )!!
+        val viewModel = SessionDetailViewModel(
+            sessionId = sessionId,
+            sessionRepository = fakeRepo,
+        )
+
+        val initial = viewModel.uiState.first { it is SessionDetailUiState.Content } as SessionDetailUiState.Content
+        assertNull(initial.selectedAppFilter)
+        assertNull(initial.filteredAppData)
+
+        viewModel.toggleAppFilter("com.game.one")
+        val filtered = viewModel.uiState.first {
+            it is SessionDetailUiState.Content && it.selectedAppFilter == "com.game.one"
+        } as SessionDetailUiState.Content
+        assertEquals(2, filtered.filteredAppData?.sampleCount)
+        assertEquals("58", filtered.filteredAppData?.fpsSeries?.minLabel)
+
+        viewModel.toggleAppFilter("com.game.one")
+        val cleared = viewModel.uiState.first {
+            it is SessionDetailUiState.Content && it.selectedAppFilter == null
+        } as SessionDetailUiState.Content
+        assertNull(cleared.filteredAppData)
+    }
+
+    @Test
+    fun sessionDetailViewModel_deleteSessionSuppressesNotFoundFlashAndCallsOnDeleted() = runTest {
+        val fakeRepo = FakeSessionRepository()
+        val sessionId = fakeRepo.saveSession(
+            listOf(
+                TelemetrySample(1_000L, 60, 90, 35.0f, "com.game.one"),
+                TelemetrySample(2_000L, 59, 90, 35.2f, "com.game.one"),
+            ),
+        )!!
+        val viewModel = SessionDetailViewModel(
+            sessionId = sessionId,
+            sessionRepository = fakeRepo,
+        )
+
+        val observedStates = mutableListOf<SessionDetailUiState>()
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            viewModel.uiState.collect { observedStates.add(it) }
+        }
+
+        // Wait for initial Content state emitted via Dispatchers.Default.
+        viewModel.uiState.first { it is SessionDetailUiState.Content }
+
+        var onDeletedCalled = false
+        viewModel.deleteSession { onDeletedCalled = true }
+        advanceUntilIdle()
+
+        assertTrue(onDeletedCalled)
+        assertNull(fakeRepo.observeSessionDetail(sessionId).first())
+        assertFalse(observedStates.any { it is SessionDetailUiState.NotFound })
+        assertTrue(viewModel.uiState.value is SessionDetailUiState.Content)
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun sortedByTimestampIfNeeded_avoidsCopyWhenOrderedAndSortsWhenOutOfOrder() {
+        val ordered = listOf(
+            TelemetrySample(1_000L, 60, 90, 35f, "com.app"),
+            TelemetrySample(2_000L, 60, 90, 35f, "com.app"),
+            TelemetrySample(2_000L, 58, 90, 35f, "com.app"),
+        )
+        assertSame(ordered, ordered.sortedByTimestampIfNeeded())
+
+        val unsorted = listOf(ordered[2], ordered[0], ordered[1])
+        val sorted = unsorted.sortedByTimestampIfNeeded()
+        assertEquals(listOf(1_000L, 2_000L, 2_000L), sorted.map { it.timestampMillis })
     }
 }
 

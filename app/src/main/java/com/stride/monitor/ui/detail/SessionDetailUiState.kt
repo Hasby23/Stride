@@ -12,6 +12,7 @@ data class ChartSeriesData(
     val maxLabel: String,
     val minY: Float?,
     val maxY: Float?,
+    val xFractions: List<Float> = emptyList(),
 )
 
 data class FilteredAppChartData(
@@ -41,5 +42,7 @@ sealed interface SessionDetailUiState {
         val batterySeries: ChartSeriesData,
         val xAxisLabels: List<String>,
         val appBreakdown: List<AppUsageStat>,
+        val selectedAppFilter: String? = null,
+        val filteredAppData: FilteredAppChartData? = null,
     ) : SessionDetailUiState
 }

@@ -16,11 +16,17 @@ interface TelemetryRepository {
     val controlState: StateFlow<MonitoringControlState>
     val shizukuState: StateFlow<ShizukuState>
     val activeAlert: StateFlow<TelemetryAlert?>
+    val isUiForeground: Boolean
 
     fun publishTelemetry(snapshot: TelemetrySnapshot)
+    fun setUiForeground(foreground: Boolean)
     fun setOverlayActive(active: Boolean)
     fun setOverlayLocked(locked: Boolean)
-    fun setRecordingState(recording: Boolean, startedAtMillis: Long? = null)
+    fun setRecordingState(
+        recording: Boolean,
+        startedAtMillis: Long? = null,
+        startedElapsedMillis: Long? = null,
+    )
     fun setPinnedPackage(packageName: String?)
     fun setActiveAlert(alert: TelemetryAlert?)
     fun requestShizukuPermission()
@@ -44,6 +50,15 @@ class DefaultTelemetryRepository(
 
     private val _activeAlert = MutableStateFlow<TelemetryAlert?>(null)
     override val activeAlert: StateFlow<TelemetryAlert?> = _activeAlert.asStateFlow()
+
+    @Volatile
+    private var _isUiForeground: Boolean = false
+    override val isUiForeground: Boolean
+        get() = _isUiForeground
+
+    override fun setUiForeground(foreground: Boolean) {
+        _isUiForeground = foreground
+    }
 
     override fun publishTelemetry(snapshot: TelemetrySnapshot) {
         _liveTelemetry.value = snapshot
@@ -72,11 +87,16 @@ class DefaultTelemetryRepository(
         }
     }
 
-    override fun setRecordingState(recording: Boolean, startedAtMillis: Long?) {
+    override fun setRecordingState(
+        recording: Boolean,
+        startedAtMillis: Long?,
+        startedElapsedMillis: Long?,
+    ) {
         _controlState.update {
             it.copy(
                 isRecording = recording,
                 recordingStartedAtMillis = if (recording) startedAtMillis else null,
+                recordingStartedElapsedMillis = if (recording) startedElapsedMillis else null,
             )
         }
     }

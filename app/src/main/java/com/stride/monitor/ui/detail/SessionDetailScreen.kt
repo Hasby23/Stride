@@ -7,7 +7,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,21 +17,25 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.AlertDialog
@@ -41,7 +45,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -78,12 +81,17 @@ import com.stride.monitor.domain.model.RecordingSessionDetail
 import com.stride.monitor.domain.model.SessionSummary
 import com.stride.monitor.domain.model.TelemetrySample
 import com.stride.monitor.domain.model.TemperatureUnit
+import com.stride.monitor.ui.components.AppIconBadge
+import com.stride.monitor.ui.components.ResolvedAppMeta
 import com.stride.monitor.ui.components.TelemetryFormatters
 import com.stride.monitor.ui.components.TelemetryLineChart
+import com.stride.monitor.ui.components.rememberResolvedAppMetadata
+import com.stride.monitor.ui.components.resolveDisplayAppName
 import com.stride.monitor.ui.theme.StrideTheme
 import com.stride.monitor.ui.theme.LocalTelemetryColors
 import com.stride.monitor.ui.theme.TelemetryColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -97,6 +105,11 @@ private enum class ChartMetric(val label: String) {
     BATTERY("Battery"),
 }
 
+private enum class DetailSection {
+    SUMMARY,
+    APPS,
+}
+
 @Composable
 fun SessionDetailRoute(
     viewModel: SessionDetailViewModel,
@@ -108,15 +121,21 @@ fun SessionDetailRoute(
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var pendingSaveDetail by remember { mutableStateOf<RecordingSessionDetail?>(null) }
     val createCsvLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/csv"),
     ) { uri: Uri? ->
-        val detail = pendingSaveDetail
-        pendingSaveDetail = null
-        if (uri == null || detail == null) return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
         coroutineScope.launch {
-            val saved = writeCsvToUri(context, uri, detail)
+            val resolved = viewModel.uiState.first { it !is SessionDetailUiState.Loading }
+            val saved = if (resolved is SessionDetailUiState.Content) {
+                writeCsvToUri(
+                    context = context,
+                    uri = uri,
+                    detail = RecordingSessionDetail(resolved.summary, resolved.samples),
+                )
+            } else {
+                false
+            }
             snackbarHostState.showSnackbar(
                 if (saved) "Session exported as CSV" else "Failed to export CSV",
             )
@@ -128,6 +147,8 @@ fun SessionDetailRoute(
         snackbarHostState = snackbarHostState,
         onNavigateBack = onNavigateBack,
         onDeleteSession = { viewModel.deleteSession(onDeleted = onNavigateBack) },
+        onSelectAppFilter = viewModel::selectAppFilter,
+        onToggleAppFilter = viewModel::toggleAppFilter,
         onShareCsv = { content ->
             coroutineScope.launch {
                 val ok = shareSessionCsv(
@@ -140,8 +161,6 @@ fun SessionDetailRoute(
             }
         },
         onSaveCsv = { content ->
-            val detail = RecordingSessionDetail(content.summary, content.samples)
-            pendingSaveDetail = detail
             createCsvLauncher.launch(SessionCsvExporter.buildFileName(content.summary))
         },
         modifier = modifier,
@@ -156,11 +175,24 @@ fun SessionDetailScreen(
     onDeleteSession: () -> Unit,
     modifier: Modifier = Modifier,
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    onSelectAppFilter: (String?) -> Unit = {},
+    onToggleAppFilter: (String) -> Unit = {},
     onShareCsv: (SessionDetailUiState.Content) -> Unit = {},
     onSaveCsv: (SessionDetailUiState.Content) -> Unit = {},
 ) {
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
+    val appIdentifiers = remember(uiState) {
+        if (uiState is SessionDetailUiState.Content) {
+            buildList(uiState.appBreakdown.size + 1) {
+                add(uiState.summary.primaryApp)
+                uiState.appBreakdown.forEach { add(it.appName) }
+            }
+        } else {
+            emptyList()
+        }
+    }
+    val resolvedAppMeta = rememberResolvedAppMetadata(appIdentifiers)
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -169,7 +201,10 @@ fun SessionDetailScreen(
             TopAppBar(
                 title = {
                     val title = if (uiState is SessionDetailUiState.Content) {
-                        TelemetryFormatters.formatAppLabel(uiState.summary.primaryApp)
+                        resolveDisplayAppName(
+                            rawIdentifier = uiState.summary.primaryApp,
+                            resolvedMeta = resolvedAppMeta[uiState.summary.primaryApp.trim()],
+                        )
                     } else {
                         "Session Details"
                     }
@@ -271,6 +306,9 @@ fun SessionDetailScreen(
             is SessionDetailUiState.Content -> {
                 SessionDetailContent(
                     content = uiState,
+                    resolvedAppMeta = resolvedAppMeta,
+                    onSelectAppFilter = onSelectAppFilter,
+                    onToggleAppFilter = onToggleAppFilter,
                     contentPadding = PaddingValues(
                         start = 16.dp,
                         end = 16.dp,
@@ -309,23 +347,26 @@ fun SessionDetailScreen(
 @Composable
 private fun SessionDetailContent(
     content: SessionDetailUiState.Content,
+    resolvedAppMeta: Map<String, ResolvedAppMeta>,
+    onSelectAppFilter: (String?) -> Unit,
+    onToggleAppFilter: (String) -> Unit,
     contentPadding: PaddingValues,
 ) {
     var selectedMetric by rememberSaveable { mutableStateOf(ChartMetric.FPS) }
     var overlayMetric by rememberSaveable { mutableStateOf<ChartMetric?>(null) }
-    var selectedAppFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var isolateSelectedApp by rememberSaveable { mutableStateOf(false) }
-    var scrubFraction by remember { mutableStateOf<Float?>(null) }
+    var selectedSection by rememberSaveable { mutableStateOf(DetailSection.SUMMARY) }
+    // Keep scrub state in a holder and pass a lambda provider down so 60–120 Hz scrubbing
+    // updates only the crosshair Draw pass and the compact ScrubInspectorSlot.
+    val scrubFractionState = remember { mutableStateOf<Float?>(null) }
 
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val telemetryColors = LocalTelemetryColors.current
 
-    val filteredAppData = remember(content, selectedAppFilter) {
-        selectedAppFilter?.let { app ->
-            SessionDetailViewModel.buildFilteredAppChartData(content, app)
-        }
-    }
+    val selectedAppFilter = content.selectedAppFilter
+    val filteredAppData = content.filteredAppData
+    val activeSection = if (content.appBreakdown.isEmpty()) DetailSection.SUMMARY else selectedSection
 
     val activeOverlaySeriesProvider: (ChartMetric) -> ChartSeriesData = { metric ->
         if (filteredAppData != null && isolateSelectedApp) {
@@ -343,16 +384,17 @@ private fun SessionDetailContent(
         state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding,
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item(key = "telemetry_chart", contentType = "telemetry_chart") {
             TelemetryChartCard(
                 content = content,
+                resolvedAppMeta = resolvedAppMeta,
                 selectedMetric = selectedMetric,
                 overlayMetric = effectiveOverlay,
                 filteredAppData = filteredAppData,
                 isolateSelectedApp = isolateSelectedApp,
-                scrubFraction = scrubFraction,
+                scrubFractionProvider = { scrubFractionState.value },
                 telemetryColors = telemetryColors,
                 onSelectMetric = { metric ->
                     selectedMetric = metric
@@ -363,44 +405,40 @@ private fun SessionDetailContent(
                 onSelectOverlay = { metric -> overlayMetric = metric },
                 onToggleIsolateApp = { isolate ->
                     isolateSelectedApp = isolate
-                    scrubFraction = null
+                    scrubFractionState.value = null
                 },
-                onClearAppFilter = {
-                    selectedAppFilter = null
-                    scrubFraction = null
+                onSelectAppFilter = { appName ->
+                    onSelectAppFilter(appName)
+                    scrubFractionState.value = null
                 },
-                onScrubFractionChange = { scrubFraction = it },
-            )
-        }
-
-        item(key = "session_overview", contentType = "session_overview") {
-            SessionOverviewCard(
-                summary = content.summary,
-                temperatureUnit = content.temperatureUnit,
+                onScrubFractionChange = { scrubFractionState.value = it },
             )
         }
 
         if (content.appBreakdown.isNotEmpty()) {
-            item(key = "apps_header", contentType = "apps_header") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Foreground Apps (${content.appBreakdown.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Text(
-                        text = "Tap to inspect on chart",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+            item(key = "detail_section_tabs", contentType = "detail_section_tabs") {
+                SegmentedOptionBar(
+                    options = listOf(DetailSection.SUMMARY, DetailSection.APPS),
+                    selected = activeSection,
+                    labelFor = { section ->
+                        when (section) {
+                            DetailSection.SUMMARY -> "Summary"
+                            DetailSection.APPS -> "Apps (${content.appBreakdown.size})"
+                        }
+                    },
+                    onSelect = { selectedSection = it },
+                )
             }
+        }
 
+        if (activeSection == DetailSection.SUMMARY) {
+            item(key = "session_overview", contentType = "session_overview") {
+                SessionOverviewCard(
+                    summary = content.summary,
+                    temperatureUnit = content.temperatureUnit,
+                )
+            }
+        } else {
             items(
                 items = content.appBreakdown,
                 key = { it.appName },
@@ -409,13 +447,13 @@ private fun SessionDetailContent(
                 val isSelected = selectedAppFilter == stat.appName
                 AppUsageRowCard(
                     stat = stat,
+                    resolvedMeta = resolvedAppMeta[stat.appName.trim()],
                     isSelected = isSelected,
+                    telemetryColors = telemetryColors,
                     onClick = {
-                        scrubFraction = null
-                        if (isSelected) {
-                            selectedAppFilter = null
-                        } else {
-                            selectedAppFilter = stat.appName
+                        scrubFractionState.value = null
+                        onToggleAppFilter(stat.appName)
+                        if (!isSelected && (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0)) {
                             coroutineScope.launch {
                                 listState.animateScrollToItem(0)
                             }
@@ -457,7 +495,14 @@ private fun axisFormatterFor(
 ): (Float) -> String =
     when (metric) {
         ChartMetric.FPS -> { value -> "${value.roundToInt()}" }
-        ChartMetric.POWER -> { value -> String.format(Locale.US, "%.0fW", value) }
+        ChartMetric.POWER -> { value ->
+            val rounded = value.roundToInt()
+            when {
+                rounded > 0 -> "+${rounded}W"
+                rounded < 0 -> "${rounded}W"
+                else -> "0W"
+            }
+        }
         ChartMetric.TEMPERATURE -> { value -> "${value.roundToInt()}${temperatureUnit.symbol}" }
         ChartMetric.BATTERY -> { value -> "${value.roundToInt()}%" }
     }
@@ -465,16 +510,17 @@ private fun axisFormatterFor(
 @Composable
 private fun TelemetryChartCard(
     content: SessionDetailUiState.Content,
+    resolvedAppMeta: Map<String, ResolvedAppMeta>,
     selectedMetric: ChartMetric,
     overlayMetric: ChartMetric?,
     filteredAppData: FilteredAppChartData?,
     isolateSelectedApp: Boolean,
-    scrubFraction: Float?,
+    scrubFractionProvider: () -> Float?,
     telemetryColors: TelemetryColors,
     onSelectMetric: (ChartMetric) -> Unit,
     onSelectOverlay: (ChartMetric?) -> Unit,
     onToggleIsolateApp: (Boolean) -> Unit,
-    onClearAppFilter: () -> Unit,
+    onSelectAppFilter: (String?) -> Unit,
     onScrubFractionChange: (Float?) -> Unit,
 ) {
     val isIsolated = filteredAppData != null && isolateSelectedApp
@@ -515,23 +561,10 @@ private fun TelemetryChartCard(
         }
     }
 
-    val inspectedSample = remember(content.samples, content.summary, filteredAppData, isIsolated, scrubFraction) {
-        scrubFraction?.let { frac ->
-            if (isIsolated) {
-                SessionDetailViewModel.findSampleAtIndexFraction(
-                    samples = filteredAppData.samples,
-                    fraction = frac,
-                )
-            } else {
-                SessionDetailViewModel.findSampleAtFraction(
-                    samples = content.samples,
-                    startedAtMillis = content.summary.startedAtMillis,
-                    durationMillis = content.summary.durationMillis,
-                    fraction = frac,
-                )
-            }
-        }
-    }
+    var showAppMenu by remember { mutableStateOf(false) }
+    var showOverlayMenu by remember { mutableStateOf(false) }
+    val showAppSelector = content.appBreakdown.size > 1
+    val showOverlaySelector = availableOverlays.isNotEmpty() && plotSeries.points.size >= 2
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -548,172 +581,399 @@ private fun TelemetryChartCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ChartMetric.entries.forEach { metric ->
-                    FilterChip(
-                        selected = selectedMetric == metric,
-                        onClick = { onSelectMetric(metric) },
-                        label = { Text(metric.label) },
-                    )
-                }
-            }
+            SegmentedOptionBar(
+                options = ChartMetric.entries,
+                selected = selectedMetric,
+                labelFor = { it.label },
+                onSelect = onSelectMetric,
+            )
 
-            if (availableOverlays.isNotEmpty() && plotSeries.points.size >= 2) {
+            if (showAppSelector || showOverlaySelector) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = "Overlay",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(end = 2.dp),
-                    )
-                    FilterChip(
-                        selected = overlayMetric == null,
-                        onClick = { onSelectOverlay(null) },
-                        label = { Text("Off") },
-                    )
-                    availableOverlays.forEach { candidate ->
-                        val dotColor = colorFor(telemetryColors, candidate)
-                        FilterChip(
-                            selected = overlayMetric == candidate,
-                            onClick = {
-                                onSelectOverlay(if (overlayMetric == candidate) null else candidate)
-                            },
-                            leadingIcon = {
-                                Box(
+                    if (showAppSelector) {
+                        val isFiltered = filteredAppData != null
+                        val isOffScreenFilter = filteredAppData != null &&
+                            RecordingSessionDetail.isOffScreenApp(filteredAppData.appName)
+                        val appAccent = when {
+                            isOffScreenFilter -> telemetryColors.warning
+                            isFiltered -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+
+                        Box(modifier = Modifier.weight(1f)) {
+                            Surface(
+                                onClick = { showAppMenu = true },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isFiltered) {
+                                    appAccent.copy(alpha = 0.12f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                border = if (isFiltered) {
+                                    BorderStroke(1.dp, appAccent.copy(alpha = 0.35f))
+                                } else {
+                                    null
+                                },
+                            ) {
+                                Row(
                                     modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(dotColor),
+                                        .heightIn(min = 36.dp)
+                                        .padding(
+                                            start = 10.dp,
+                                            end = if (isFiltered) 3.dp else 10.dp,
+                                            top = 3.dp,
+                                            bottom = 3.dp,
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (filteredAppData != null) {
+                                        AppIconBadge(
+                                            appIdentifier = filteredAppData.appName,
+                                            resolvedMeta = resolvedAppMeta[filteredAppData.appName.trim()],
+                                            warningColor = telemetryColors.warning,
+                                            size = 18.dp,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.FilterList,
+                                            contentDescription = null,
+                                            tint = appAccent,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = if (filteredAppData != null) {
+                                            resolveDisplayAppName(
+                                                rawIdentifier = filteredAppData.appName,
+                                                resolvedMeta = resolvedAppMeta[filteredAppData.appName.trim()],
+                                            )
+                                        } else {
+                                            "All apps (${content.appBreakdown.size})"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (isFiltered) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (isFiltered) appAccent else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (isFiltered) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(30.dp)
+                                                .clip(CircleShape)
+                                                .clickable { onSelectAppFilter(null) },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Clear app filter",
+                                                tint = appAccent,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = "Choose app filter",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            DropdownMenu(
+                                expanded = showAppMenu,
+                                onDismissRequest = { showAppMenu = false },
+                                modifier = Modifier.widthIn(min = 220.dp),
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "All apps",
+                                            fontWeight = if (content.selectedAppFilter == null) {
+                                                FontWeight.SemiBold
+                                            } else {
+                                                FontWeight.Normal
+                                            },
+                                        )
+                                    },
+                                    leadingIcon = if (content.selectedAppFilter == null) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    trailingIcon = {
+                                        Text(
+                                            text = TelemetryFormatters.formatDuration(content.summary.durationMillis),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    },
+                                    onClick = {
+                                        showAppMenu = false
+                                        onSelectAppFilter(null)
+                                    },
                                 )
-                            },
-                            label = { Text(candidate.label) },
-                        )
+                                content.appBreakdown.forEach { stat ->
+                                    val isSelected = content.selectedAppFilter == stat.appName
+                                    val isOffScreen = RecordingSessionDetail.isOffScreenApp(stat.appName)
+                                    val percent = (stat.fraction * 100f).roundToInt()
+                                    val meta = resolvedAppMeta[stat.appName.trim()]
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = resolveDisplayAppName(stat.appName, meta),
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (isOffScreen) {
+                                                    telemetryColors.warning
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            AppIconBadge(
+                                                appIdentifier = stat.appName,
+                                                resolvedMeta = meta,
+                                                warningColor = telemetryColors.warning,
+                                                size = 24.dp,
+                                            )
+                                        },
+                                        trailingIcon = {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Text(
+                                                    text = "${TelemetryFormatters.formatDuration(stat.durationMillis)} · $percent%",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                                if (isSelected) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Check,
+                                                        contentDescription = null,
+                                                        tint = if (isOffScreen) {
+                                                            telemetryColors.warning
+                                                        } else {
+                                                            MaterialTheme.colorScheme.primary
+                                                        },
+                                                        modifier = Modifier.size(16.dp),
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onClick = {
+                                            showAppMenu = false
+                                            onSelectAppFilter(stat.appName)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (showOverlaySelector) {
+                        val hasOverlay = overlayMetric != null
+                        Box(modifier = if (!showAppSelector) Modifier.fillMaxWidth() else Modifier) {
+                            Surface(
+                                onClick = { showOverlayMenu = true },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (hasOverlay) {
+                                    secondaryColor.copy(alpha = 0.12f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                },
+                                border = if (hasOverlay) {
+                                    BorderStroke(1.dp, secondaryColor.copy(alpha = 0.35f))
+                                } else {
+                                    null
+                                },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .heightIn(min = 36.dp)
+                                        .padding(
+                                            start = 10.dp,
+                                            end = if (hasOverlay) 3.dp else 10.dp,
+                                            top = 3.dp,
+                                            bottom = 3.dp,
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (hasOverlay) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(secondaryColor),
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Layers,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = if (overlayMetric != null) {
+                                            "vs ${overlayMetric.label}"
+                                        } else {
+                                            "Overlay"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (hasOverlay) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (hasOverlay) secondaryColor else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                    )
+                                    if (hasOverlay) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(30.dp)
+                                                .clip(CircleShape)
+                                                .clickable { onSelectOverlay(null) },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Clear overlay",
+                                                tint = secondaryColor,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = "Choose overlay metric",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                            }
+
+                            DropdownMenu(
+                                expanded = showOverlayMenu,
+                                onDismissRequest = { showOverlayMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("No overlay") },
+                                    leadingIcon = if (overlayMetric == null) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onClick = {
+                                        showOverlayMenu = false
+                                        onSelectOverlay(null)
+                                    },
+                                )
+                                availableOverlays.forEach { candidate ->
+                                    val dotColor = colorFor(telemetryColors, candidate)
+                                    val isSelected = overlayMetric == candidate
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = candidate.label,
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(9.dp)
+                                                    .clip(CircleShape)
+                                                    .background(dotColor),
+                                            )
+                                        },
+                                        trailingIcon = if (isSelected) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = null,
+                                                    tint = dotColor,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            showOverlayMenu = false
+                                            onSelectOverlay(if (isSelected) null else candidate)
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
 
             if (filteredAppData != null) {
-                val isNotActiveFilter = RecordingSessionDetail.isOffScreenApp(filteredAppData.appName)
-                val filterAccent = if (isNotActiveFilter) {
-                    telemetryColors.warning
-                } else {
-                    MaterialTheme.colorScheme.primary
-                }
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = filterAccent.copy(alpha = 0.12f),
-                    border = BorderStroke(1.dp, filterAccent.copy(alpha = 0.35f)),
-                    shape = RoundedCornerShape(14.dp),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.FilterList,
-                                contentDescription = null,
-                                tint = filterAccent,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = TelemetryFormatters.formatAppLabel(filteredAppData.appName),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = filterAccent,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "${TelemetryFormatters.formatDuration(filteredAppData.durationMillis)} • ${filteredAppData.sampleCount} samples",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            IconButton(
-                                onClick = onClearAppFilter,
-                                modifier = Modifier.size(26.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Clear app filter",
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = !isolateSelectedApp,
-                                onClick = { onToggleIsolateApp(false) },
-                                label = { Text("Highlight") },
-                            )
-                            FilterChip(
-                                selected = isolateSelectedApp,
-                                onClick = { onToggleIsolateApp(true) },
-                                label = { Text("Only this app") },
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (inspectedSample != null) {
-                ScrubInspectorBanner(
-                    sample = inspectedSample,
-                    sessionStartMillis = content.summary.startedAtMillis,
-                    temperatureUnit = content.temperatureUnit,
-                    onClear = { onScrubFractionChange(null) },
-                )
-            } else if (plotSeries.points.size >= 2) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.TouchApp,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Text(
-                            text = "Tap or drag chart to inspect",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (overlayMetric != null) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            LegendDot(label = selectedMetric.label, color = chartColor)
-                            LegendDot(label = overlayMetric.label, color = secondaryColor)
-                        }
-                    }
+                    Text(
+                        text = "${TelemetryFormatters.formatDuration(filteredAppData.durationMillis)} · ${filteredAppData.sampleCount} samples",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    CompactBinaryToggle(
+                        firstLabel = "Highlight",
+                        secondLabel = "Only app",
+                        secondSelected = isolateSelectedApp,
+                        onSelectSecond = onToggleIsolateApp,
+                    )
                 }
             }
+
+            ScrubInspectorSlot(
+                samples = content.samples,
+                summary = content.summary,
+                filteredAppData = filteredAppData,
+                resolvedAppMeta = resolvedAppMeta,
+                isIsolated = isIsolated,
+                temperatureUnit = content.temperatureUnit,
+                hasPlottablePoints = plotSeries.points.size >= 2,
+                selectedMetric = selectedMetric,
+                overlayMetric = overlayMetric,
+                chartColor = chartColor,
+                secondaryColor = secondaryColor,
+                scrubFractionProvider = scrubFractionProvider,
+                onClearScrub = { onScrubFractionChange(null) },
+            )
 
             val yAxisFormatter = remember(selectedMetric, content.temperatureUnit) {
                 axisFormatterFor(selectedMetric, content.temperatureUnit)
@@ -736,6 +996,7 @@ private fun TelemetryChartCard(
 
             TelemetryLineChart(
                 values = plotSeries.points,
+                xFractions = plotSeries.xFractions,
                 lineColor = chartColor,
                 height = 176.dp,
                 minY = plotSeries.minY,
@@ -744,18 +1005,23 @@ private fun TelemetryChartCard(
                 yAxisValueFormatter = yAxisFormatter,
                 xAxisLabels = if (isIsolated) filteredAppData.xAxisLabels else content.xAxisLabels,
                 emptyLabel = if (isIsolated) {
-                    "Need at least 2 samples to plot ${TelemetryFormatters.formatAppLabel(filteredAppData.appName)}"
+                    val isolatedName = resolveDisplayAppName(
+                        rawIdentifier = filteredAppData.appName,
+                        resolvedMeta = resolvedAppMeta[filteredAppData.appName.trim()],
+                    )
+                    "Need at least 2 samples to plot $isolatedName"
                 } else {
                     "Not enough samples to plot ${selectedMetric.label.lowercase()}"
                 },
                 secondaryValues = secondarySeries?.points.orEmpty(),
+                secondaryXFractions = secondarySeries?.xFractions.orEmpty(),
                 secondaryLineColor = secondaryColor,
                 secondaryMinY = secondarySeries?.minY,
                 secondaryMaxY = secondarySeries?.maxY,
                 secondaryYAxisValueFormatter = secondaryYAxisFormatter,
                 highlightRanges = activeHighlightRanges,
                 highlightColor = activeHighlightColor,
-                selectedFraction = scrubFraction,
+                selectedFractionProvider = scrubFractionProvider,
                 onScrubFractionChange = if (plotSeries.points.size >= 2) onScrubFractionChange else null,
             )
 
@@ -773,6 +1039,196 @@ private fun TelemetryChartCard(
                 }
                 StatPill(label = "Avg", value = statsSeries.avgLabel, modifier = Modifier.weight(1f))
                 StatPill(label = "Max", value = statsSeries.maxLabel, modifier = Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun <T> SegmentedOptionBar(
+    options: List<T>,
+    selected: T,
+    labelFor: (T) -> String,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            options.forEach { option ->
+                val isSelected = option == selected
+                Surface(
+                    onClick = { if (!isSelected) onSelect(option) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        Color.Transparent
+                    },
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = labelFor(option),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactBinaryToggle(
+    firstLabel: String,
+    secondLabel: String,
+    secondSelected: Boolean,
+    onSelectSecond: (Boolean) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(9.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Row(
+            modifier = Modifier.padding(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            CompactTogglePill(
+                label = firstLabel,
+                selected = !secondSelected,
+                onClick = { if (secondSelected) onSelectSecond(false) },
+            )
+            CompactTogglePill(
+                label = secondLabel,
+                selected = secondSelected,
+                onClick = { if (!secondSelected) onSelectSecond(true) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactTogglePill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(7.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun ScrubInspectorSlot(
+    samples: List<TelemetrySample>,
+    summary: SessionSummary,
+    filteredAppData: FilteredAppChartData?,
+    resolvedAppMeta: Map<String, ResolvedAppMeta>,
+    isIsolated: Boolean,
+    temperatureUnit: TemperatureUnit,
+    hasPlottablePoints: Boolean,
+    selectedMetric: ChartMetric,
+    overlayMetric: ChartMetric?,
+    chartColor: Color,
+    secondaryColor: Color,
+    scrubFractionProvider: () -> Float?,
+    onClearScrub: () -> Unit,
+) {
+    val scrubFraction = scrubFractionProvider()
+    val inspectedSample = remember(samples, summary, filteredAppData, isIsolated, scrubFraction) {
+        scrubFraction?.let { frac ->
+            if (isIsolated && filteredAppData != null) {
+                SessionDetailViewModel.findSampleAtIndexFraction(
+                    samples = filteredAppData.samples,
+                    fraction = frac,
+                )
+            } else {
+                SessionDetailViewModel.findSampleAtFraction(
+                    samples = samples,
+                    startedAtMillis = summary.startedAtMillis,
+                    durationMillis = summary.durationMillis,
+                    fraction = frac,
+                )
+            }
+        }
+    }
+
+    if (inspectedSample != null) {
+        ScrubInspectorBanner(
+            sample = inspectedSample,
+            resolvedAppName = resolveDisplayAppName(
+                rawIdentifier = inspectedSample.foregroundApp,
+                resolvedMeta = resolvedAppMeta[inspectedSample.foregroundApp.trim()],
+            ),
+            sessionStartMillis = summary.startedAtMillis,
+            temperatureUnit = temperatureUnit,
+            onClear = onClearScrub,
+        )
+    } else if (hasPlottablePoints) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.TouchApp,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = "Tap or drag chart to inspect",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (overlayMetric != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LegendDot(label = selectedMetric.label, color = chartColor)
+                    LegendDot(label = overlayMetric.label, color = secondaryColor)
+                }
             }
         }
     }
@@ -804,6 +1260,7 @@ private fun LegendDot(
 @Composable
 private fun ScrubInspectorBanner(
     sample: TelemetrySample,
+    resolvedAppName: String,
     sessionStartMillis: Long,
     temperatureUnit: TemperatureUnit,
     onClear: () -> Unit,
@@ -827,7 +1284,7 @@ private fun ScrubInspectorBanner(
                 Text(
                     text = "+${TelemetryFormatters.formatDuration(elapsedMillis)} • " +
                         "${TelemetryFormatters.formatTimeOfDay(sample.timestampMillis)} • " +
-                        TelemetryFormatters.formatAppLabel(sample.foregroundApp),
+                        resolvedAppName,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -991,11 +1448,15 @@ private fun DetailKeyValueRow(
 @Composable
 private fun AppUsageRowCard(
     stat: AppUsageStat,
+    resolvedMeta: ResolvedAppMeta?,
     isSelected: Boolean,
+    telemetryColors: TelemetryColors,
     onClick: () -> Unit,
 ) {
-    val telemetryColors = LocalTelemetryColors.current
     val isNotActive = RecordingSessionDetail.isOffScreenApp(stat.appName)
+    val displayName = resolveDisplayAppName(stat.appName, resolvedMeta)
+    val showPackageSubtitle = stat.appName.contains('.') &&
+        !displayName.equals(stat.appName, ignoreCase = true)
     val accentColor = if (isNotActive) {
         telemetryColors.warning
     } else {
@@ -1024,34 +1485,50 @@ private fun AppUsageRowCard(
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (isSelected) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = "Selected on chart",
-                            tint = accentColor,
-                            modifier = Modifier.size(15.dp),
+                AppIconBadge(
+                    appIdentifier = stat.appName,
+                    resolvedMeta = resolvedMeta,
+                    warningColor = telemetryColors.warning,
+                    size = 34.dp,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = "Selected on chart",
+                                tint = accentColor,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                        Text(
+                            text = displayName,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (isNotActive) telemetryColors.warning else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Text(
-                        text = stat.appName,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (isNotActive) telemetryColors.warning else MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (showPackageSubtitle) {
+                        Text(
+                            text = stat.appName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 Text(
                     text = "${TelemetryFormatters.formatDuration(stat.durationMillis)} (${(stat.fraction * 100f).roundToInt()}%)",
@@ -1073,6 +1550,26 @@ private fun AppUsageRowCard(
     }
 }
 
+private const val MAX_CACHED_EXPORT_FILES = 5
+
+internal fun pruneExportCache(
+    exportDir: File,
+    keepFileName: String,
+    maxFiles: Int = MAX_CACHED_EXPORT_FILES,
+) {
+    val files = exportDir.listFiles()?.filter { it.isFile } ?: return
+    val limit = maxFiles.coerceAtLeast(1)
+    if (files.size <= limit) return
+
+    val staleCandidates = files
+        .filter { it.name != keepFileName }
+        .sortedByDescending { it.lastModified() }
+    val retainCount = (limit - 1).coerceAtLeast(0)
+    for (stale in staleCandidates.drop(retainCount)) {
+        stale.delete()
+    }
+}
+
 private suspend fun shareSessionCsv(
     context: Context,
     detail: RecordingSessionDetail,
@@ -1083,6 +1580,7 @@ private suspend fun shareSessionCsv(
             val fileName = SessionCsvExporter.buildFileName(detail.summary)
             val target = File(exportDir, fileName)
             target.writeText(SessionCsvExporter.buildCsv(detail), Charsets.UTF_8)
+            pruneExportCache(exportDir = exportDir, keepFileName = fileName)
             target
         }.getOrNull()
     } ?: return false
@@ -1133,8 +1631,8 @@ private val PreviewDetail = RecordingSessionDetail(
         primaryApp = "com.miHoYo.GenshinImpact",
         onePercentLowFps = 48,
         avgFrameTimeMs = 17.4f,
-        avgPowerWatts = 4.65f,
-        peakPowerWatts = 6.10f,
+        avgPowerWatts = -4.65f,
+        peakPowerWatts = -6.10f,
     ),
     samples = listOf(58, 60, 59, 55, 52, 49, 56, 60, 60, 59, 60, 60).mapIndexed { index, fps ->
         TelemetrySample(
@@ -1145,7 +1643,7 @@ private val PreviewDetail = RecordingSessionDetail(
             foregroundApp = if (index < 9) "com.miHoYo.GenshinImpact" else "com.android.launcher3",
             frameTimeMs = 1_000f / fps,
             onePercentLowFps = (fps - 6).coerceAtLeast(30),
-            powerWatts = 4.1f + (index % 4) * 0.5f,
+            powerWatts = -(4.1f + (index % 4) * 0.5f),
         )
     },
 )

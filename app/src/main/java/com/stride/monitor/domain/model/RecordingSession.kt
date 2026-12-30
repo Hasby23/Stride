@@ -38,10 +38,22 @@ data class RecordingSessionDetail(
     val samples: List<TelemetrySample>,
 ) {
     val appBreakdown: List<AppUsageStat>
-        get() {
+        get() = computeAppBreakdown(samples)
+
+    companion object {
+        const val UNKNOWN_APP = "Unknown"
+        const val IN_BACKGROUND_APP = "In background"
+
+        fun isOffScreenApp(appName: String): Boolean {
+            val trimmed = appName.trim()
+            return trimmed.equals(IN_BACKGROUND_APP, ignoreCase = true) ||
+                trimmed.equals("Not active", ignoreCase = true)
+        }
+
+        fun computeAppBreakdown(samples: List<TelemetrySample>): List<AppUsageStat> {
             if (samples.isEmpty()) return emptyList()
 
-            val ordered = samples.sortedBy { it.timestampMillis }
+            val ordered = samples.sortedByTimestampIfNeeded()
             val countsByApp = LinkedHashMap<String, Int>()
             val durationByApp = LinkedHashMap<String, Long>()
 
@@ -91,17 +103,16 @@ data class RecordingSessionDetail(
                         .thenByDescending { it.sampleCount },
                 )
         }
+    }
+}
 
-    companion object {
-        const val UNKNOWN_APP = "Unknown"
-        const val IN_BACKGROUND_APP = "In background"
-
-        fun isOffScreenApp(appName: String): Boolean {
-            val trimmed = appName.trim()
-            return trimmed.equals(IN_BACKGROUND_APP, ignoreCase = true) ||
-                trimmed.equals("Not active", ignoreCase = true)
+internal fun List<TelemetrySample>.sortedByTimestampIfNeeded(): List<TelemetrySample> {
+    for (i in 1 until size) {
+        if (this[i].timestampMillis < this[i - 1].timestampMillis) {
+            return sortedBy { it.timestampMillis }
         }
     }
+    return this
 }
 
 data class AppUsageStat(

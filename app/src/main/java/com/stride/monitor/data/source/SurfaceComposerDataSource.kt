@@ -8,6 +8,7 @@ import android.util.Log
 import com.stride.monitor.domain.model.FpsSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -67,8 +68,9 @@ class ShizukuSurfaceComposerDataSource(
     private var lastPageFlipCount: Int? = null
     private var lastPageFlipElapsedMs: Long = 0L
 
-    private var binderDumpSupported: Boolean? = null
+    private var binderDumpRetryAfterElapsedMs: Long = 0L
     private val layerLatencyTrackers = mutableMapOf<String, LayerLatencyState>()
+    private val nonBufferLayerMissCounts = mutableMapOf<String, Int>()
     private var timestatsPrimed: Boolean = false
     private var lastTimestatsResetElapsedMs: Long = 0L
 
@@ -84,8 +86,24 @@ class ShizukuSurfaceComposerDataSource(
         pageFlipSupported = null
         lastPageFlipCount = null
         lastPageFlipElapsedMs = 0L
-        binderDumpSupported = null
+        binderDumpRetryAfterElapsedMs = 0L
         layerLatencyTrackers.clear()
+        nonBufferLayerMissCounts.clear()
+        timestatsPrimed = false
+        lastTimestatsResetElapsedMs = 0L
+    }
+
+    private fun isBinderDumpAllowed(): Boolean {
+        val retryAfter = binderDumpRetryAfterElapsedMs
+        return retryAfter == 0L || SystemClock.elapsedRealtime() >= retryAfter
+    }
+
+    private fun markBinderDumpFailure() {
+        binderDumpRetryAfterElapsedMs = SystemClock.elapsedRealtime() + BINDER_DUMP_RETRY_COOLDOWN_MS
+        cachedSurfaceFlinger = null
+        cachedWindowManager = null
+        layerLatencyTrackers.clear()
+        nonBufferLayerMissCounts.clear()
         timestatsPrimed = false
         lastTimestatsResetElapsedMs = 0L
     }
@@ -107,9 +125,13 @@ class ShizukuSurfaceComposerDataSource(
                 if (pageFlipReading != null) {
                     return pageFlipReading
                 }
+            } else {
+                // Reset baseline while bypassed so unpinning later doesn't average across the pinned interval.
+                lastPageFlipCount = null
+                lastPageFlipElapsedMs = 0L
             }
 
-            if (binderDumpSupported != false) {
+            if (isBinderDumpAllowed()) {
                 val binderDumpReading = trySampleViaBinderDump(sfBinder, wmBinder, pinnedPackage)
                 if (binderDumpReading != null) {
                     return binderDumpReading
@@ -212,8 +234,7 @@ class ShizukuSurfaceComposerDataSource(
             val windowDump = dumpBinder(wmBinder, WINDOW_DISPLAYS_ARGS)
             if (windowDump.isNullOrBlank()) {
                 Log.w(TAG, "Direct window Binder dump returned empty; falling back to shell")
-                binderDumpSupported = false
-                layerLatencyTrackers.clear()
+                markBinderDumpFailure()
                 return null
             }
 
@@ -226,9 +247,18 @@ class ShizukuSurfaceComposerDataSource(
                 isPinnedTarget = pinnedPackage != null,
             )
             if (latencyResult != null) {
-                binderDumpSupported = true
-                timestatsPrimed = false
-                lastTimestatsResetElapsedMs = 0L
+                binderDumpRetryAfterElapsedMs = 0L
+                if (timestatsPrimed) {
+                    try {
+                        dumpBinder(sfBinder, SF_DISABLE_ARGS)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        // Best-effort cleanup of global TimeStats when returning to --latency.
+                    }
+                    timestatsPrimed = false
+                    lastTimestatsResetElapsedMs = 0L
+                }
                 return latencyResult
             }
 
@@ -243,10 +273,7 @@ class ShizukuSurfaceComposerDataSource(
             throw e
         } catch (e: Throwable) {
             Log.w(TAG, "Direct Binder dump failed; falling back to shell", e)
-            binderDumpSupported = false
-            layerLatencyTrackers.clear()
-            timestatsPrimed = false
-            lastTimestatsResetElapsedMs = 0L
+            markBinderDumpFailure()
             null
         }
     }
@@ -270,6 +297,7 @@ class ShizukuSurfaceComposerDataSource(
         )
         if (candidates.isEmpty()) {
             layerLatencyTrackers.clear()
+            nonBufferLayerMissCounts.clear()
             if (isPinnedTarget) {
                 val isFocused = detectedFocusedApp.equals(targetPackage, ignoreCase = true)
                 return SurfaceComposerReading(
@@ -283,32 +311,58 @@ class ShizukuSurfaceComposerDataSource(
             return null
         }
 
+        val candidateSet = candidates.toSet()
         val previousTrackerKeys = layerLatencyTrackers.keys.toSet()
-        layerLatencyTrackers.keys.retainAll(candidates.toSet())
+        layerLatencyTrackers.keys.retainAll(candidateSet)
+        nonBufferLayerMissCounts.keys.retainAll(candidateSet)
 
+        val polledLayers = HashSet<String>(candidates.size)
         var bestPrimaryResult: LatencyFpsResult? = null
         var bestFallbackResult: LatencyFpsResult? = null
         var hasNewPrimaryContentLayer = false
         var hasBufferLayer = false
 
         for (layerName in candidates) {
+            val isPrimary = SurfaceFlingerParser.isPrimaryContentLayer(layerName)
+            // Primary layers ([BBQ] / BLAST SurfaceView) are sorted ahead of UI/container layers.
+            // Once an active primary layer wins, fallback layers cannot override it—skip their IPCs.
+            if (!isPrimary && shouldShortCircuitFallbackLayers(bestPrimaryResult, hasNewPrimaryContentLayer)) {
+                break
+            }
+            if (isNonBufferContainerCandidate(layerName) &&
+                (nonBufferLayerMissCounts[layerName] ?: 0) >= NON_BUFFER_MISS_THRESHOLD
+            ) {
+                continue
+            }
+
             val latencyDump = dumpBinder(sfBinder, arrayOf(SF_LATENCY_FLAG, layerName)) ?: continue
             val nowMonoNs = System.nanoTime()
             val nowBootNs = SystemClock.elapsedRealtimeNanos()
-            val parsed = SurfaceFlingerParser.parseLatencyDump(latencyDump) ?: continue
+            val parsed = SurfaceFlingerParser.parseLatencyDump(latencyDump)
+            val result = if (parsed != null) {
+                SurfaceFlingerParser.computeLatencyFps(
+                    data = parsed,
+                    previousState = layerLatencyTrackers[layerName],
+                    nowPollMonoNs = nowMonoNs,
+                    nowClockCandidatesNs = listOf(nowMonoNs, nowBootNs),
+                )
+            } else {
+                null
+            }
+            if (result == null) {
+                if (isNonBufferContainerCandidate(layerName)) {
+                    nonBufferLayerMissCounts[layerName] =
+                        ((nonBufferLayerMissCounts[layerName] ?: 0) + 1).coerceAtMost(NON_BUFFER_MISS_THRESHOLD)
+                }
+                continue
+            }
 
-            val previousState = layerLatencyTrackers[layerName]
-            val result = SurfaceFlingerParser.computeLatencyFps(
-                data = parsed,
-                previousState = previousState,
-                nowPollMonoNs = nowMonoNs,
-                nowClockCandidatesNs = listOf(nowMonoNs, nowBootNs),
-            ) ?: continue
-
+            nonBufferLayerMissCounts.remove(layerName)
+            polledLayers.add(layerName)
             layerLatencyTrackers[layerName] = result.nextState
             hasBufferLayer = true
 
-            if (SurfaceFlingerParser.isPrimaryContentLayer(layerName)) {
+            if (isPrimary) {
                 if (layerName !in previousTrackerKeys) {
                     hasNewPrimaryContentLayer = true
                 }
@@ -323,6 +377,8 @@ class ShizukuSurfaceComposerDataSource(
                 }
             }
         }
+
+        layerLatencyTrackers.keys.retainAll(polledLayers)
 
         if (!hasBufferLayer) {
             if (isPinnedTarget) {
@@ -348,15 +404,23 @@ class ShizukuSurfaceComposerDataSource(
             bestFallbackResult != null -> bestFallbackResult
             else -> bestPrimaryResult
         }
+        val winningFps = winning?.fps ?: 0.0
+        val isOnScreen = resolveTargetOnScreen(
+            isPinnedTarget = isPinnedTarget,
+            targetPackage = targetPackage,
+            detectedFocusedApp = detectedFocusedApp,
+            fps = winningFps,
+            hasNewPrimaryContentLayer = hasNewPrimaryContentLayer,
+        )
         return SurfaceComposerReading(
-            fps = winning?.fps?.roundToInt() ?: 0,
+            fps = winningFps.roundToInt(),
             foregroundApp = targetPackage,
             source = FpsSource.ISURFACE_COMPOSER,
             frameTimeMs = winning?.avgFrameTimeMs,
             onePercentLowFps = winning?.onePercentLowFps,
             displayRefreshRateHz = winning?.refreshRateHz,
             detectedFocusedApp = detectedFocusedApp,
-            isTargetOnScreen = true,
+            isTargetOnScreen = isOnScreen,
         )
     }
 
@@ -398,23 +462,23 @@ class ShizukuSurfaceComposerDataSource(
             (!statsDump.contains("SurfaceFlinger") && !statsDump.contains("totalFrames"))
         ) {
             Log.w(TAG, "Direct SurfaceFlinger Binder dump returned invalid payload; falling back to shell")
-            binderDumpSupported = false
-            timestatsPrimed = false
+            markBinderDumpFailure()
             return null
         }
 
-        binderDumpSupported = true
+        binderDumpRetryAfterElapsedMs = 0L
         val parsedFps = SurfaceFlingerParser.parseFps(
             rawOutput = statsDump,
             targetLayerQuery = targetPackage,
             elapsedWindowMillis = elapsedWindowMs,
             allowGlobalFallback = !isPinnedTarget,
         )
-        val isOnScreen = if (isPinnedTarget) {
-            parsedFps != null || detectedFocusedApp.equals(targetPackage, ignoreCase = true)
-        } else {
-            true
-        }
+        val isOnScreen = resolveTargetOnScreen(
+            isPinnedTarget = isPinnedTarget,
+            targetPackage = targetPackage,
+            detectedFocusedApp = detectedFocusedApp,
+            fps = parsedFps ?: 0.0,
+        )
         val fps = parsedFps?.roundToInt() ?: 0
         val refreshRateHz = SurfaceFlingerParser.parseDisplayRefreshRate(statsDump)?.toFloat()
 
@@ -430,7 +494,7 @@ class ShizukuSurfaceComposerDataSource(
     }
 
     private suspend fun readFocusedPackageViaBinderOrShell(wmBinder: IBinder): String? {
-        if (binderDumpSupported != false) {
+        if (isBinderDumpAllowed()) {
             val windowDump = try {
                 dumpBinder(wmBinder, WINDOW_DISPLAYS_ARGS)
             } catch (e: CancellationException) {
@@ -459,6 +523,7 @@ class ShizukuSurfaceComposerDataSource(
      * the remote service (and this thread) stuck writing a full pipe. EOF happens once
      * `transact()` returns and the local [writeFd] is closed in `finally`.
      */
+    @OptIn(DelicateCoroutinesApi::class)
     private suspend fun dumpBinder(binder: IBinder, args: Array<String>): String? = coroutineScope {
         ensureActive()
         val pipe = ParcelFileDescriptor.createPipe()
@@ -480,7 +545,10 @@ class ShizukuSurfaceComposerDataSource(
         } finally {
             reply.recycle()
             data.recycle()
-            runCatching { writeFd.close() }
+            try {
+                writeFd.close()
+            } catch (_: Throwable) {
+            }
         }
 
         val output = readerJob.await()
@@ -488,13 +556,14 @@ class ShizukuSurfaceComposerDataSource(
     }
 
     private suspend fun sampleViaShellFallback(pinnedPackage: String?): SurfaceComposerReading? {
-        if (!Shizuku.pingBinder()) return null
+        val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (!binderAlive) return null
         val isPinnedTarget = pinnedPackage != null
 
         if (!timestatsPrimed) {
             val initOutput = shizukuDataSource.executeCommand(SHELL_INIT_COMMAND)
                 .getOrNull()
-                .orEmpty()
+                ?: return null
             timestatsPrimed = true
             lastTimestatsResetElapsedMs = SystemClock.elapsedRealtime()
             val focusedPackage = SurfaceFlingerParser.parseFocusedPackage(initOutput)
@@ -510,18 +579,24 @@ class ShizukuSurfaceComposerDataSource(
             )
         }
 
-        val nowElapsedMs = SystemClock.elapsedRealtime()
-        val elapsedWindowMs = (nowElapsedMs - lastTimestatsResetElapsedMs)
-            .takeIf { lastTimestatsResetElapsedMs > 0L && it > 0L }
-            ?: DEFAULT_WINDOW_MS
-
         val combinedOutput = shizukuDataSource.executeCommand(SHELL_POLL_COMMAND)
             .getOrNull()
-            .orEmpty()
-        lastTimestatsResetElapsedMs = SystemClock.elapsedRealtime()
+            ?: return null
+        val pollCompletedMs = SystemClock.elapsedRealtime()
+        val elapsedWindowMs = (pollCompletedMs - lastTimestatsResetElapsedMs)
+            .takeIf { lastTimestatsResetElapsedMs > 0L && it > 0L }
+            ?: DEFAULT_WINDOW_MS
+        lastTimestatsResetElapsedMs = pollCompletedMs
 
         val windowSection = combinedOutput.substringBefore(SHELL_SECTION_DELIMITER)
         val statsSection = combinedOutput.substringAfter(SHELL_SECTION_DELIMITER, "")
+        if (statsSection.isBlank() ||
+            (!statsSection.contains("SurfaceFlinger") && !statsSection.contains("totalFrames"))
+        ) {
+            Log.w(TAG, "Shell SurfaceFlinger dump returned invalid payload")
+            timestatsPrimed = false
+            return null
+        }
 
         val focusedPackage = SurfaceFlingerParser.parseFocusedPackage(windowSection)
         val targetPackage = pinnedPackage ?: focusedPackage
@@ -531,11 +606,12 @@ class ShizukuSurfaceComposerDataSource(
             elapsedWindowMillis = elapsedWindowMs,
             allowGlobalFallback = !isPinnedTarget,
         )
-        val isOnScreen = if (isPinnedTarget) {
-            parsedFps != null || focusedPackage.equals(targetPackage, ignoreCase = true)
-        } else {
-            true
-        }
+        val isOnScreen = resolveTargetOnScreen(
+            isPinnedTarget = isPinnedTarget,
+            targetPackage = targetPackage,
+            detectedFocusedApp = focusedPackage,
+            fps = parsedFps ?: 0.0,
+        )
         val fps = parsedFps?.roundToInt() ?: 0
         val refreshRateHz = SurfaceFlingerParser.parseDisplayRefreshRate(statsSection)?.toFloat()
 
@@ -559,6 +635,41 @@ class ShizukuSurfaceComposerDataSource(
         private const val TRANSACTION_GET_PAGE_FLIP_COUNT = 1013
         private const val DEFAULT_WINDOW_MS = 1_000L
         private const val MAX_LATENCY_CANDIDATE_LAYERS = 8
+        private const val NON_BUFFER_MISS_THRESHOLD = 2
+        private const val BINDER_DUMP_RETRY_COOLDOWN_MS = 15_000L
+
+        internal fun shouldShortCircuitFallbackLayers(
+            bestPrimaryResult: LatencyFpsResult?,
+            hasNewPrimaryContentLayer: Boolean,
+        ): Boolean {
+            return bestPrimaryResult != null &&
+                (bestPrimaryResult.fps > 0.0 || hasNewPrimaryContentLayer)
+        }
+
+        internal fun isNonBufferContainerCandidate(layerName: String): Boolean {
+            return !SurfaceFlingerParser.isPrimaryContentLayer(layerName) &&
+                !layerName.startsWith("VRI-", ignoreCase = true)
+        }
+
+        /**
+         * Determines whether a pinned target app is genuinely on screen rather than leaving a
+         * stale 0 FPS layer cached in SurfaceFlinger while another fullscreen app is focused.
+         */
+        internal fun resolveTargetOnScreen(
+            isPinnedTarget: Boolean,
+            targetPackage: String?,
+            detectedFocusedApp: String?,
+            fps: Double,
+            hasNewPrimaryContentLayer: Boolean = false,
+        ): Boolean {
+            if (!isPinnedTarget) return true
+            if (!targetPackage.isNullOrBlank() &&
+                detectedFocusedApp.equals(targetPackage, ignoreCase = true)
+            ) {
+                return true
+            }
+            return fps > 0.0 || hasNewPrimaryContentLayer
+        }
 
         private val WINDOW_DISPLAYS_ARGS = arrayOf("displays")
         private val SF_LIST_ARGS = arrayOf("--list")

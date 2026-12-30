@@ -1,11 +1,15 @@
 package com.stride.monitor
 
+import com.stride.monitor.data.source.LatencyFpsResult
 import com.stride.monitor.data.source.LayerLatencyState
+import com.stride.monitor.data.source.ShizukuSurfaceComposerDataSource
 import com.stride.monitor.data.source.SurfaceFlingerLatencyData
 import com.stride.monitor.data.source.SurfaceFlingerParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.roundToInt
 
@@ -383,6 +387,170 @@ class SurfaceFlingerParserTest {
         assertEquals(
             false,
             SurfaceFlingerParser.isPrimaryContentLayer("VRI-com.game/com.game.MainActivity#2600"),
+        )
+    }
+
+    @Test
+    fun selectCandidateLayersFromNodes_ignoresChildrenUnderDetachedAncestorAndNegativeParentId() {
+        val rawList = """
+            RequestedLayerState{ActivityRecord{abc u0 com.game.bg/com.game.bg.MainActivity t10}#100 parentId=0}
+            RequestedLayerState{538b2a8 com.game.bg/com.game.bg.MainActivity#101 parentId=100}
+            RequestedLayerState{VRI-com.game.bg/com.game.bg.MainActivity#102 parentId=101}
+            RequestedLayerState{24a581 SurfaceView[com.game.bg/com.game.bg.MainActivity](BLAST)#103 parentId=102}
+            RequestedLayerState{VRI-com.game.neg/com.game.neg.MainActivity#200 parentId=-1 relativeParentId=-1 z=0}
+            RequestedLayerState{SurfaceView[com.game.neg/com.game.neg.MainActivity](BLAST)#201 parentId=200}
+        """.trimIndent()
+
+        val nodes = SurfaceFlingerParser.parseLayerNodes(rawList)
+        assertEquals(
+            "VRI-com.game.neg/com.game.neg.MainActivity#200",
+            nodes.firstOrNull { it.id == 200L }?.name,
+        )
+        assertEquals(-1L, nodes.firstOrNull { it.id == 200L }?.parentId)
+
+        assertEquals(
+            emptyList<String>(),
+            SurfaceFlingerParser.selectCandidateLayersFromNodes(nodes, "com.game.bg"),
+        )
+        assertEquals(
+            emptyList<String>(),
+            SurfaceFlingerParser.selectCandidateLayersFromNodes(nodes, "com.game.neg"),
+        )
+    }
+
+    @Test
+    fun selectCandidateLayersFromNodes_handlesCyclicParentIdsWithoutHanging() {
+        val nodes = listOf(
+            com.stride.monitor.data.source.SurfaceFlingerLayerNode(
+                name = "VRI-com.game.cycle/com.game.cycle.MainActivity#1",
+                id = 1L,
+                parentId = 2L,
+            ),
+            com.stride.monitor.data.source.SurfaceFlingerLayerNode(
+                name = "Bounds for - com.game.cycle/com.game.cycle.MainActivity#2",
+                id = 2L,
+                parentId = 1L,
+            ),
+        )
+
+        val candidates = SurfaceFlingerParser.selectCandidateLayersFromNodes(nodes, "com.game.cycle")
+        assertEquals(listOf("VRI-com.game.cycle/com.game.cycle.MainActivity#1"), candidates)
+    }
+
+    @Test
+    fun packageMatching_avoidsPrefixSubstringCollisionsInListAndTimestats() {
+        val rawList = """
+            RequestedLayerState{VRI-com.example.app.pro/com.example.app.pro.MainActivity#100 parentId=99}
+            RequestedLayerState{VRI-com.example.app2/com.example.app2.MainActivity#101 parentId=99}
+        """.trimIndent()
+        val nodes = SurfaceFlingerParser.parseLayerNodes(rawList)
+        assertEquals(
+            emptyList<String>(),
+            SurfaceFlingerParser.selectCandidateLayersFromNodes(nodes, "com.example.app"),
+        )
+
+        val timestats = """
+            layerName = SurfaceView[com.example.app.pro/MainActivity](BLAST)#10
+            packageName = com.example.app.pro
+            totalFrames = 60
+            averageFPS = 60.0
+        """.trimIndent()
+        assertNull(SurfaceFlingerParser.parseBestLayerStats(timestats, "com.example.app"))
+    }
+
+    @Test
+    fun parseFocusedPackage_prefersDefaultDisplayOverSecondaryDisplay() {
+        val multiDisplayDump = """
+            WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
+              Display: mDisplayId=0
+                mCurrentFocus=null
+                mFocusedApp=ActivityRecord{9f8e7d6 u0 com.game.primary/.MainActivity t12}
+              Display: mDisplayId=2
+                mCurrentFocus=Window{a1b2c3d u0 com.virtual.display/.MirrorActivity}
+                mFocusedApp=ActivityRecord{1a2b3c4 u0 com.virtual.display/.MirrorActivity t99}
+        """.trimIndent()
+
+        assertEquals("com.game.primary", SurfaceFlingerParser.parseFocusedPackage(multiDisplayDump))
+    }
+
+    @Test
+    fun computeLatencyFps_doesNotInflateShortBurstAfterBufferResetAsWraparound() {
+        val periodNs = 8_333_333L
+        val baseNs = 60_000_000_000_000L
+        val prevState = LayerLatencyState(
+            lastPresentNs = baseNs,
+            lastPollMonoNs = baseNs + 2_000_000L,
+            wasActive = true,
+        )
+        // Layer buffer reset: only 3 new frames (spanning 16.7ms) over a 1.0s poll window.
+        val resetFrames = listOf(
+            baseNs + 500_000_000L,
+            baseNs + 500_000_000L + periodNs,
+            baseNs + 500_000_000L + periodNs * 2L,
+        )
+
+        val result = SurfaceFlingerParser.computeLatencyFps(
+            data = SurfaceFlingerLatencyData(periodNs, resetFrames),
+            previousState = prevState,
+            nowPollMonoNs = prevState.lastPollMonoNs + 1_000_000_000L,
+        )
+
+        assertEquals(3, result?.fps?.roundToInt())
+    }
+
+    @Test
+    fun latencyScanHelpers_shortCircuitAfterActivePrimaryAndClassifyContainers() {
+        val dummyState = LayerLatencyState(lastPresentNs = 1L, lastPollMonoNs = 1L, wasActive = true)
+        val activePrimary = LatencyFpsResult(fps = 60.0, nextState = dummyState)
+        val idlePrimary = LatencyFpsResult(fps = 0.0, nextState = dummyState)
+
+        assertTrue(
+            ShizukuSurfaceComposerDataSource.shouldShortCircuitFallbackLayers(
+                bestPrimaryResult = activePrimary,
+                hasNewPrimaryContentLayer = false,
+            ),
+        )
+        assertTrue(
+            ShizukuSurfaceComposerDataSource.shouldShortCircuitFallbackLayers(
+                bestPrimaryResult = idlePrimary,
+                hasNewPrimaryContentLayer = true,
+            ),
+        )
+        assertFalse(
+            ShizukuSurfaceComposerDataSource.shouldShortCircuitFallbackLayers(
+                bestPrimaryResult = idlePrimary,
+                hasNewPrimaryContentLayer = false,
+            ),
+        )
+        assertFalse(
+            ShizukuSurfaceComposerDataSource.shouldShortCircuitFallbackLayers(
+                bestPrimaryResult = null,
+                hasNewPrimaryContentLayer = false,
+            ),
+        )
+
+        assertFalse(
+            ShizukuSurfaceComposerDataSource.isNonBufferContainerCandidate("[BBQ] TTPS-Player-5#121299#121300"),
+        )
+        assertFalse(
+            ShizukuSurfaceComposerDataSource.isNonBufferContainerCandidate(
+                "24a581 SurfaceView[com.game/MainActivity](BLAST)#2608",
+            ),
+        )
+        assertFalse(
+            ShizukuSurfaceComposerDataSource.isNonBufferContainerCandidate(
+                "VRI-com.game/com.game.MainActivity#2600",
+            ),
+        )
+        assertTrue(
+            ShizukuSurfaceComposerDataSource.isNonBufferContainerCandidate(
+                "538b2a8 com.game/com.game.MainActivity#2599",
+            ),
+        )
+        assertTrue(
+            ShizukuSurfaceComposerDataSource.isNonBufferContainerCandidate(
+                "24a581 SurfaceView[com.game/MainActivity]#2607",
+            ),
         )
     }
 }

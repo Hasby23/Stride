@@ -17,7 +17,6 @@ data class DashboardUiState(
     val shizukuState: ShizukuState = ShizukuState(),
     val activeAlert: TelemetryAlert? = null,
     val samplingIntervalMillis: Long = 1_000L,
-    val autoRecordArmedCount: Int = 0,
     val recordingElapsedMillis: Long = 0L,
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val isLoadingApps: Boolean = false,

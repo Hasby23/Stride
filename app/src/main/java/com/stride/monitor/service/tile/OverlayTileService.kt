@@ -26,18 +26,26 @@ class OverlayTileService : TileService() {
             .value
 
         if (controls.isOverlayActive) {
-            MonitoringService.sendAction(this, MonitoringService.ACTION_STOP_OVERLAY)
-            updateTileAppearance(isActive = false, isLocked = false)
+            val dispatched = MonitoringService.sendAction(this, MonitoringService.ACTION_STOP_OVERLAY)
+            if (dispatched) {
+                updateTileAppearance(isActive = false, isLocked = false)
+            } else {
+                syncTileState()
+            }
             return
         }
 
         if (Settings.canDrawOverlays(this)) {
-            MonitoringService.sendAction(
+            val dispatched = MonitoringService.sendAction(
                 context = this,
                 action = MonitoringService.ACTION_START_OVERLAY,
                 promoteForeground = true,
             )
-            updateTileAppearance(isActive = true, isLocked = false)
+            if (dispatched) {
+                updateTileAppearance(isActive = true, isLocked = false)
+            } else {
+                syncTileState()
+            }
         } else {
             val permissionIntent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,

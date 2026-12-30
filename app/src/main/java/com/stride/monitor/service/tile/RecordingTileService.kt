@@ -23,15 +23,23 @@ class RecordingTileService : TileService() {
             .isRecording
 
         if (isRecording) {
-            MonitoringService.sendAction(this, MonitoringService.ACTION_STOP_RECORDING)
-            updateTileAppearance(isRecording = false)
+            val dispatched = MonitoringService.sendAction(this, MonitoringService.ACTION_STOP_RECORDING)
+            if (dispatched) {
+                updateTileAppearance(isRecording = false)
+            } else {
+                syncTileState()
+            }
         } else {
-            MonitoringService.sendAction(
+            val dispatched = MonitoringService.sendAction(
                 context = this,
                 action = MonitoringService.ACTION_START_RECORDING,
                 promoteForeground = true,
             )
-            updateTileAppearance(isRecording = true)
+            if (dispatched) {
+                updateTileAppearance(isRecording = true)
+            } else {
+                syncTileState()
+            }
         }
     }
 

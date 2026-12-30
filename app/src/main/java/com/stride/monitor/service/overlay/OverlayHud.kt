@@ -1,16 +1,12 @@
 package com.stride.monitor.service.overlay
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColor
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,13 +30,23 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
@@ -67,7 +73,6 @@ private val FpsGood = Color(0xFF34D399)
 private val FpsWarn = Color(0xFFFBBF24)
 private val FpsLow = Color(0xFFF87171)
 private val RecordingRed = Color(0xFFEF4444)
-private val HudMenuTransformOrigin = TransformOrigin(0.5f, 0f)
 
 private const val HUD_MENU_ENTER_MS = 150
 private const val HUD_MENU_EXIT_MS = 110
@@ -80,15 +85,13 @@ fun OverlayHud(
     foregroundApp: String?,
     isRecording: Boolean,
     modifier: Modifier = Modifier,
-    onePercentLowFps: Int? = null,
     powerWatts: Float? = null,
     isCharging: Boolean = false,
-    recordingElapsedMillis: Long = 0L,
+    isPlugged: Boolean = false,
     pinnedPackage: String? = null,
     isPinnedTargetOnScreen: Boolean = true,
-    canPinCurrentApp: Boolean = false,
+    isLocalFallback: Boolean = false,
     isLocked: Boolean = false,
-    isExpanded: Boolean = false,
     temperatureUnit: TemperatureUnit = TemperatureUnit.CELSIUS,
     hudOpacity: Float = UserSettings.DEFAULT_HUD_OPACITY,
     hudSize: HudSizeOption = HudSizeOption.STANDARD,
@@ -96,10 +99,6 @@ fun OverlayHud(
     showAppName: Boolean = true,
     activeAlert: TelemetryAlert? = null,
     onToggleExpanded: () -> Unit = {},
-    onToggleRecording: () -> Unit = {},
-    onTogglePin: () -> Unit = {},
-    onLockOverlay: () -> Unit = {},
-    onCloseOverlay: () -> Unit = {},
 ) {
     val fpsColor = when {
         fps >= 55 -> FpsGood
@@ -120,14 +119,9 @@ fun OverlayHud(
 
     val pillShape = RoundedCornerShape(14.dp)
     val pillBackground = HudBaseSurface.copy(alpha = clampedOpacity)
-    val controlBackground = HudControlBaseSurface.copy(alpha = (clampedOpacity + 0.08f).coerceAtMost(0.96f))
 
-    // Pre-build menu icon vectors when the HUD mounts so the first expand tap never stalls.
-    val recordIcon = remember { Icons.Rounded.FiberManualRecord }
-    val stopIcon = remember { Icons.Rounded.Stop }
     val pinIcon = remember { Icons.Rounded.PushPin }
     val lockIcon = remember { Icons.Rounded.Lock }
-    val closeIcon = remember { Icons.Rounded.Close }
     val warnIcon = remember { Icons.Rounded.WarningAmber }
 
     val alertAccent = when (activeAlert) {
@@ -135,9 +129,11 @@ fun OverlayHud(
         is TelemetryAlert.FpsDropWarning -> FpsWarn
         null -> null
     }
-    val borderColor = if (alertAccent != null) {
+    // Keep the animated Color inside State<Color> and read it only in the Draw phase so
+    // the 60–120 Hz alert pulse never recomposes OverlayHud on top of games.
+    val animatedBorderColorState: State<Color>? = if (alertAccent != null) {
         val pulseTransition = rememberInfiniteTransition(label = "hud_alert_pulse")
-        val animatedBorder by pulseTransition.animateColor(
+        pulseTransition.animateColor(
             initialValue = alertAccent.copy(alpha = 0.95f),
             targetValue = alertAccent.copy(alpha = 0.30f),
             animationSpec = infiniteRepeatable(
@@ -146,23 +142,37 @@ fun OverlayHud(
             ),
             label = "hud_alert_border",
         )
-        animatedBorder
     } else {
-        HudBorder
+        null
     }
     val borderWidth = if (alertAccent != null) 1.5.dp else 1.dp
 
-    Column(
-        modifier = modifier.graphicsLayer {
-            alpha = if (isLocked) 0.78f else 1f
-        },
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .clip(pillShape)
+    Row(
+        modifier = modifier
+            .clip(pillShape)
                 .background(pillBackground)
-                .border(width = borderWidth, color = borderColor, shape = pillShape)
+                .drawWithCache {
+                    val strokeWidthPx = borderWidth.toPx()
+                    val halfStroke = strokeWidthPx * 0.5f
+                    val cornerPx = (14.dp.toPx() - halfStroke).coerceAtLeast(0f)
+                    val cornerRadius = CornerRadius(cornerPx, cornerPx)
+                    val topLeft = Offset(halfStroke, halfStroke)
+                    val borderSize = Size(
+                        width = (size.width - strokeWidthPx).coerceAtLeast(0f),
+                        height = (size.height - strokeWidthPx).coerceAtLeast(0f),
+                    )
+                    val stroke = Stroke(width = strokeWidthPx)
+                    onDrawWithContent {
+                        drawContent()
+                        drawRoundRect(
+                            color = animatedBorderColorState?.value ?: HudBorder,
+                            topLeft = topLeft,
+                            size = borderSize,
+                            cornerRadius = cornerRadius,
+                            style = stroke,
+                        )
+                    }
+                }
                 .clickable(
                     enabled = !isLocked,
                     interactionSource = remember { MutableInteractionSource() },
@@ -218,9 +228,15 @@ fun OverlayHud(
 
             if (showPower && powerWatts != null) {
                 HudSeparator()
+                val powerTint = when {
+                    powerWatts >= 0.05f -> FpsGood
+                    powerWatts <= -6.5f -> FpsLow
+                    (isCharging || isPlugged) && powerWatts <= -0.05f -> FpsWarn
+                    else -> HudPowerColor
+                }
                 Text(
-                    text = TelemetryFormatters.formatCompactPowerWatts(powerWatts, isCharging),
-                    color = HudPowerColor,
+                    text = TelemetryFormatters.formatCompactPowerWatts(powerWatts),
+                    color = powerTint,
                     style = numericStyle,
                     maxLines = 1,
                 )
@@ -236,6 +252,29 @@ fun OverlayHud(
             )
 
             when {
+                pinnedPackage != null && isLocalFallback -> {
+                    HudSeparator()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = pinIcon,
+                            contentDescription = "Local frame monitor fallback",
+                            tint = FpsWarn,
+                            modifier = Modifier.size((11f * fontScale).dp),
+                        )
+                        Text(
+                            text = "Local",
+                            color = FpsWarn,
+                            fontSize = (11f * fontScale).sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 88.dp),
+                        )
+                    }
+                }
                 pinnedPackage != null && !isPinnedTargetOnScreen -> {
                     HudSeparator()
                     Row(
@@ -284,132 +323,227 @@ fun OverlayHud(
                         }
                     }
                 }
-                showAppName && !foregroundApp.isNullOrBlank() -> {
-                    HudSeparator()
-                    Text(
-                        text = formatShortPackageName(foregroundApp),
-                        color = HudTextSecondary,
-                        fontSize = (11f * fontScale).sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 88.dp),
-                    )
-                }
+            showAppName && !foregroundApp.isNullOrBlank() -> {
+                HudSeparator()
+                Text(
+                    text = formatShortPackageName(foregroundApp),
+                    color = HudTextSecondary,
+                    fontSize = (11f * fontScale).sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 88.dp),
+                )
             }
         }
+    }
+}
 
-        AnimatedVisibility(
-            visible = isExpanded && !isLocked,
-            enter = fadeIn(
+/**
+ * Standalone animated controls popup hosted in its own `WindowManager` window so the main HUD
+ * pill never shifts or jumps when expanding/collapsing near the bottom or right screen edges.
+ */
+@Composable
+fun OverlayHudControlsPopup(
+    isVisible: Boolean,
+    expandAbove: Boolean,
+    pivotFractionX: Float,
+    onePercentLowFps: Int?,
+    pinnedPackage: String?,
+    isPinnedTargetOnScreen: Boolean,
+    isLocalFallback: Boolean,
+    canPinCurrentApp: Boolean,
+    isRecording: Boolean,
+    recordingElapsedMillis: Long,
+    hudOpacity: Float,
+    hudSize: HudSizeOption,
+    onToggleRecording: () -> Unit,
+    onTogglePin: () -> Unit,
+    onLockOverlay: () -> Unit,
+    onCloseOverlay: () -> Unit,
+    onExitFinished: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var hasEntered by remember { mutableStateOf(false) }
+    val revealProgress = remember { Animatable(0f) }
+    val latestOnExitFinished by rememberUpdatedState(onExitFinished)
+
+    LaunchedEffect(isVisible) {
+        if (isVisible) {
+            hasEntered = true
+            revealProgress.animateTo(
+                targetValue = 1f,
                 animationSpec = tween(durationMillis = HUD_MENU_ENTER_MS, easing = FastOutSlowInEasing),
-            ) + scaleIn(
-                animationSpec = tween(durationMillis = HUD_MENU_ENTER_MS, easing = FastOutSlowInEasing),
-                initialScale = 0.92f,
-                transformOrigin = HudMenuTransformOrigin,
-            ),
-            exit = fadeOut(
+            )
+        } else if (hasEntered) {
+            revealProgress.animateTo(
+                targetValue = 0f,
                 animationSpec = tween(durationMillis = HUD_MENU_EXIT_MS, easing = FastOutSlowInEasing),
-            ) + scaleOut(
-                animationSpec = tween(durationMillis = HUD_MENU_EXIT_MS, easing = FastOutSlowInEasing),
-                targetScale = 0.92f,
-                transformOrigin = HudMenuTransformOrigin,
-            ),
-        ) {
-            Column(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(controlBackground)
-                    .border(width = 1.dp, color = HudBorder, shape = RoundedCornerShape(12.dp))
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                val statusParts = buildList {
-                    if (onePercentLowFps != null) {
-                        add("1% low $onePercentLowFps FPS")
-                    }
-                    if (pinnedPackage != null) {
-                        val pinnedName = formatShortPackageName(pinnedPackage)
-                        add(
-                            if (isPinnedTargetOnScreen) {
-                                "Pinned: $pinnedName"
-                            } else {
-                                "Pinned: $pinnedName (in background)"
-                            },
-                        )
-                    }
-                }
-                if (statusParts.isNotEmpty()) {
-                    Text(
-                        text = statusParts.joinToString(" • "),
-                        color = if (pinnedPackage != null && !isPinnedTargetOnScreen) FpsWarn else HudTextSecondary,
-                        style = TextStyle(
-                            fontSize = (10f * fontScale).sp,
-                            fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            )
+            latestOnExitFinished()
+        }
+    }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val recLabel = if (isRecording) {
-                        "Stop ${TelemetryFormatters.formatDuration(recordingElapsedMillis)}"
-                    } else {
-                        "Record"
-                    }
-                    HudActionChip(
-                        icon = if (isRecording) stopIcon else recordIcon,
-                        label = recLabel,
-                        iconTint = RecordingRed,
-                        backgroundColor = if (isRecording) {
-                            RecordingRed.copy(alpha = 0.24f)
-                        } else {
-                            HudActionBg
-                        },
-                        fontScale = fontScale,
-                        onClick = onToggleRecording,
-                    )
+    HudControlsCard(
+        onePercentLowFps = onePercentLowFps,
+        pinnedPackage = pinnedPackage,
+        isPinnedTargetOnScreen = isPinnedTargetOnScreen,
+        isLocalFallback = isLocalFallback,
+        canPinCurrentApp = canPinCurrentApp,
+        isRecording = isRecording,
+        recordingElapsedMillis = recordingElapsedMillis,
+        hudOpacity = hudOpacity,
+        hudSize = hudSize,
+        onToggleRecording = onToggleRecording,
+        onTogglePin = onTogglePin,
+        onLockOverlay = onLockOverlay,
+        onCloseOverlay = onCloseOverlay,
+        actionsEnabled = isVisible,
+        modifier = modifier.graphicsLayer {
+            val p = revealProgress.value
+            val scale = 0.92f + 0.08f * p
+            alpha = p
+            scaleX = scale
+            scaleY = scale
+            transformOrigin = TransformOrigin(
+                pivotFractionX = pivotFractionX.coerceIn(0.05f, 0.95f),
+                pivotFractionY = if (expandAbove) 1f else 0f,
+            )
+        },
+    )
+}
 
-                    if (pinnedPackage != null || canPinCurrentApp) {
-                        val isPinned = pinnedPackage != null
-                        HudActionChip(
-                            icon = pinIcon,
-                            label = if (isPinned) "Unpin" else "Pin",
-                            iconTint = FpsGood,
-                            backgroundColor = if (isPinned) {
-                                FpsGood.copy(alpha = 0.22f)
-                            } else {
-                                HudActionBg
-                            },
-                            fontScale = fontScale,
-                            onClick = onTogglePin,
-                        )
-                    }
+@Composable
+private fun HudControlsCard(
+    onePercentLowFps: Int?,
+    pinnedPackage: String?,
+    isPinnedTargetOnScreen: Boolean,
+    isLocalFallback: Boolean,
+    canPinCurrentApp: Boolean,
+    isRecording: Boolean,
+    recordingElapsedMillis: Long,
+    hudOpacity: Float,
+    hudSize: HudSizeOption,
+    onToggleRecording: () -> Unit,
+    onTogglePin: () -> Unit,
+    onLockOverlay: () -> Unit,
+    onCloseOverlay: () -> Unit,
+    modifier: Modifier = Modifier,
+    actionsEnabled: Boolean = true,
+) {
+    val clampedOpacity = hudOpacity.coerceIn(
+        UserSettings.MIN_HUD_OPACITY,
+        UserSettings.MAX_HUD_OPACITY,
+    )
+    val fontScale = hudSize.fontScale
+    val controlBackground = HudControlBaseSurface.copy(alpha = (clampedOpacity + 0.08f).coerceAtMost(0.96f))
 
-                    HudActionChip(
-                        icon = lockIcon,
-                        label = "Lock",
-                        iconTint = HudTextPrimary,
-                        backgroundColor = HudActionBg,
-                        fontScale = fontScale,
-                        onClick = onLockOverlay,
-                    )
+    val recordIcon = remember { Icons.Rounded.FiberManualRecord }
+    val stopIcon = remember { Icons.Rounded.Stop }
+    val pinIcon = remember { Icons.Rounded.PushPin }
+    val lockIcon = remember { Icons.Rounded.Lock }
+    val closeIcon = remember { Icons.Rounded.Close }
 
-                    HudActionChip(
-                        icon = closeIcon,
-                        label = "Hide",
-                        iconTint = HudTextSecondary,
-                        backgroundColor = HudActionBg,
-                        fontScale = fontScale,
-                        onClick = onCloseOverlay,
-                    )
-                }
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(controlBackground)
+            .border(width = 1.dp, color = HudBorder, shape = RoundedCornerShape(12.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        val statusParts = buildList {
+            if (onePercentLowFps != null) {
+                add("1% low $onePercentLowFps FPS")
             }
+            if (pinnedPackage != null) {
+                val pinnedName = formatShortPackageName(pinnedPackage)
+                add(
+                    when {
+                        isLocalFallback -> "Pinned: $pinnedName (Local fallback)"
+                        isPinnedTargetOnScreen -> "Pinned: $pinnedName"
+                        else -> "Pinned: $pinnedName (in background)"
+                    },
+                )
+            }
+        }
+        if (statusParts.isNotEmpty()) {
+            Text(
+                text = statusParts.joinToString(" • "),
+                color = if (pinnedPackage != null && (isLocalFallback || !isPinnedTargetOnScreen)) {
+                    FpsWarn
+                } else {
+                    HudTextSecondary
+                },
+                style = TextStyle(
+                    fontSize = (10f * fontScale).sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val recLabel = if (isRecording) {
+                "Stop ${TelemetryFormatters.formatDuration(recordingElapsedMillis)}"
+            } else {
+                "Record"
+            }
+            HudActionChip(
+                icon = if (isRecording) stopIcon else recordIcon,
+                label = recLabel,
+                iconTint = RecordingRed,
+                backgroundColor = if (isRecording) {
+                    RecordingRed.copy(alpha = 0.24f)
+                } else {
+                    HudActionBg
+                },
+                fontScale = fontScale,
+                enabled = actionsEnabled,
+                onClick = onToggleRecording,
+            )
+
+            if (pinnedPackage != null || canPinCurrentApp) {
+                val isPinned = pinnedPackage != null
+                HudActionChip(
+                    icon = pinIcon,
+                    label = if (isPinned) "Unpin" else "Pin",
+                    iconTint = FpsGood,
+                    backgroundColor = if (isPinned) {
+                        FpsGood.copy(alpha = 0.22f)
+                    } else {
+                        HudActionBg
+                    },
+                    fontScale = fontScale,
+                    enabled = actionsEnabled,
+                    onClick = onTogglePin,
+                )
+            }
+
+            HudActionChip(
+                icon = lockIcon,
+                label = "Lock",
+                iconTint = HudTextPrimary,
+                backgroundColor = HudActionBg,
+                fontScale = fontScale,
+                enabled = actionsEnabled,
+                onClick = onLockOverlay,
+            )
+
+            HudActionChip(
+                icon = closeIcon,
+                label = "Hide",
+                iconTint = HudTextSecondary,
+                backgroundColor = HudActionBg,
+                fontScale = fontScale,
+                enabled = actionsEnabled,
+                onClick = onCloseOverlay,
+            )
         }
     }
 }
@@ -421,13 +555,14 @@ private fun HudActionChip(
     iconTint: Color,
     backgroundColor: Color,
     fontScale: Float,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .background(backgroundColor)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -470,17 +605,31 @@ internal fun formatShortPackageName(packageName: String): String {
 @Preview(name = "Overlay HUD Expanded")
 @Composable
 private fun OverlayHudExpandedPreview() {
-    OverlayHud(
-        fps = 60,
-        onePercentLowFps = 54,
-        batteryTempCelsius = 36.4f,
-        powerWatts = 4.2f,
-        batteryPercent = 84,
-        foregroundApp = "com.miHoYo.GenshinImpact",
-        isRecording = true,
-        recordingElapsedMillis = 84_000L,
-        isExpanded = true,
-    )
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        OverlayHud(
+            fps = 60,
+            batteryTempCelsius = 36.4f,
+            powerWatts = -4.2f,
+            batteryPercent = 84,
+            foregroundApp = "com.miHoYo.GenshinImpact",
+            isRecording = true,
+        )
+        HudControlsCard(
+            onePercentLowFps = 54,
+            pinnedPackage = null,
+            isPinnedTargetOnScreen = true,
+            isLocalFallback = false,
+            canPinCurrentApp = true,
+            isRecording = true,
+            recordingElapsedMillis = 84_000L,
+            hudOpacity = UserSettings.DEFAULT_HUD_OPACITY,
+            hudSize = HudSizeOption.STANDARD,
+            onToggleRecording = {},
+            onTogglePin = {},
+            onLockOverlay = {},
+            onCloseOverlay = {},
+        )
+    }
 }
 
 @Preview(name = "Overlay HUD Thermal Alert")
@@ -489,7 +638,7 @@ private fun OverlayHudThermalAlertPreview() {
     OverlayHud(
         fps = 42,
         batteryTempCelsius = 43.2f,
-        powerWatts = 5.8f,
+        powerWatts = -5.8f,
         batteryPercent = 18,
         foregroundApp = null,
         isRecording = false,

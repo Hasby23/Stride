@@ -12,20 +12,27 @@ import com.stride.monitor.domain.model.RecordingSessionDetail
 import com.stride.monitor.domain.model.SessionSummary
 import com.stride.monitor.domain.model.TelemetrySample
 import com.stride.monitor.domain.model.TemperatureUnit
+import com.stride.monitor.domain.model.sortedByTimestampIfNeeded
 import com.stride.monitor.ui.components.TelemetryFormatters
-import com.stride.monitor.ui.components.downsampleMinMax
+import com.stride.monitor.ui.components.downsampleMinMaxXY
 import com.stride.monitor.ui.components.niceFpsAxisMax
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNot
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -38,14 +45,33 @@ class SessionDetailViewModel(
     temperatureUnitFlow: Flow<TemperatureUnit> = flowOf(TemperatureUnit.CELSIUS),
 ) : ViewModel() {
 
-    val uiState: StateFlow<SessionDetailUiState> = combine(
-        sessionRepository.observeSessionDetail(sessionId),
+    private val selectedAppFilterFlow = MutableStateFlow<String?>(null)
+    private val isDeletingFlow = MutableStateFlow(false)
+
+    private val baseStateFlow: Flow<SessionDetailUiState> = combine(
+        sessionRepository.observeSessionDetail(sessionId)
+            .filterNot { detail -> detail == null && isDeletingFlow.value },
         temperatureUnitFlow.distinctUntilChanged(),
     ) { detail, tempUnit ->
         if (detail == null) {
             SessionDetailUiState.NotFound
         } else {
             buildContentState(detail, tempUnit)
+        }
+    }.flowOn(Dispatchers.Default)
+
+    val uiState: StateFlow<SessionDetailUiState> = combine(
+        baseStateFlow,
+        selectedAppFilterFlow,
+    ) { baseState, selectedApp ->
+        if (baseState !is SessionDetailUiState.Content || selectedApp == null) {
+            baseState
+        } else {
+            val filtered = buildFilteredAppChartData(baseState, selectedApp)
+            baseState.copy(
+                selectedAppFilter = if (filtered != null) selectedApp else null,
+                filteredAppData = filtered,
+            )
         }
     }
         .flowOn(Dispatchers.Default)
@@ -55,10 +81,28 @@ class SessionDetailViewModel(
             initialValue = SessionDetailUiState.Loading,
         )
 
+    fun selectAppFilter(appName: String?) {
+        selectedAppFilterFlow.value = appName
+    }
+
+    fun toggleAppFilter(appName: String) {
+        selectedAppFilterFlow.update { current -> if (current == appName) null else appName }
+    }
+
     fun deleteSession(onDeleted: () -> Unit) {
+        if (!isDeletingFlow.compareAndSet(false, true)) return
         viewModelScope.launch {
-            sessionRepository.deleteSession(sessionId)
-            onDeleted()
+            try {
+                withContext(NonCancellable) {
+                    sessionRepository.deleteSession(sessionId)
+                }
+                onDeleted()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                isDeletingFlow.value = false
+                throw t
+            }
         }
     }
 
@@ -67,10 +111,11 @@ class SessionDetailViewModel(
             detail: RecordingSessionDetail,
             temperatureUnit: TemperatureUnit = TemperatureUnit.CELSIUS,
         ): SessionDetailUiState.Content {
-            val samples = detail.samples.sortedBy { it.timestampMillis }
+            val samples = detail.samples.sortedByTimestampIfNeeded()
             val built = buildSeriesForSamples(
                 orderedSamples = samples,
                 temperatureUnit = temperatureUnit,
+                startedAtMillis = detail.summary.startedAtMillis,
                 durationMillis = detail.summary.durationMillis,
                 summaryOverride = detail.summary,
             )
@@ -84,7 +129,7 @@ class SessionDetailViewModel(
                 temperatureSeries = built.temperatureSeries,
                 batterySeries = built.batterySeries,
                 xAxisLabels = built.xAxisLabels,
-                appBreakdown = detail.appBreakdown,
+                appBreakdown = RecordingSessionDetail.computeAppBreakdown(samples),
             )
         }
 
@@ -112,6 +157,7 @@ class SessionDetailViewModel(
             val built = buildSeriesForSamples(
                 orderedSamples = matchingSamples,
                 temperatureUnit = content.temperatureUnit,
+                startedAtMillis = null,
                 durationMillis = durationMillis,
                 summaryOverride = null,
             )
@@ -211,12 +257,17 @@ class SessionDetailViewModel(
         private fun buildSeriesForSamples(
             orderedSamples: List<TelemetrySample>,
             temperatureUnit: TemperatureUnit,
+            startedAtMillis: Long?,
             durationMillis: Long,
             summaryOverride: SessionSummary?,
         ): BuiltSeriesBundle {
+            val fpsX = ArrayList<Float>(orderedSamples.size)
             val fpsRaw = ArrayList<Float>(orderedSamples.size)
+            val powerX = ArrayList<Float>(orderedSamples.size)
             val powerRaw = ArrayList<Float>(orderedSamples.size)
+            val tempX = ArrayList<Float>(orderedSamples.size)
             val tempDisplayRaw = ArrayList<Float>(orderedSamples.size)
+            val batteryX = ArrayList<Float>(orderedSamples.size)
             val batteryRaw = ArrayList<Float>(orderedSamples.size)
 
             var fpsSum = 0L
@@ -237,15 +288,27 @@ class SessionDetailViewModel(
             var batteryMin = Int.MAX_VALUE
             var batteryMax = Int.MIN_VALUE
 
+            val useTimestamps = startedAtMillis != null && durationMillis > 0L
             for (i in orderedSamples.indices) {
                 val sample = orderedSamples[i]
+                val xFrac = if (useTimestamps) {
+                    ((sample.timestampMillis - startedAtMillis).toFloat() / durationMillis.toFloat())
+                        .coerceIn(0f, 1f)
+                } else if (orderedSamples.size > 1) {
+                    i.toFloat() / orderedSamples.lastIndex.toFloat()
+                } else {
+                    0f
+                }
+
+                fpsX.add(xFrac)
                 fpsRaw.add(sample.fps.toFloat())
                 fpsSum += sample.fps
                 if (sample.fps < fpsMin) fpsMin = sample.fps
                 if (sample.fps > fpsMax) fpsMax = sample.fps
 
-                val power = sample.powerWatts?.takeIf { it.isFinite() && it >= 0f }
+                val power = sample.powerWatts?.takeIf { it.isFinite() && abs(it) <= 200f }
                 if (power != null) {
+                    powerX.add(xFrac)
                     powerRaw.add(power)
                     powerSum += power
                     if (power < powerMin) powerMin = power
@@ -255,6 +318,7 @@ class SessionDetailViewModel(
                 val tempC = sample.batteryTempCelsius
                 if (tempC != null) {
                     val tempDisplay = TelemetryFormatters.celsiusToDisplayTemp(tempC, temperatureUnit)
+                    tempX.add(xFrac)
                     tempDisplayRaw.add(tempDisplay)
                     tempCelsiusSum += tempC
                     if (tempC < tempCelsiusMin) tempCelsiusMin = tempC
@@ -265,6 +329,7 @@ class SessionDetailViewModel(
 
                 val battery = sample.batteryPercent
                 if (battery != null) {
+                    batteryX.add(xFrac)
                     batteryRaw.add(battery.toFloat())
                     batterySum += battery
                     if (battery < batteryMin) batteryMin = battery
@@ -282,8 +347,10 @@ class SessionDetailViewModel(
                 null
             }
 
+            val downsampledFps = downsampleMinMaxXY(fpsX, fpsRaw)
             val fpsSeries = ChartSeriesData(
-                points = downsampleMinMax(fpsRaw),
+                points = downsampledFps.values,
+                xFractions = downsampledFps.xFractions,
                 minLabel = if (hasFps) "$resolvedMinFps" else "--",
                 avgLabel = if (hasFps) String.format(Locale.US, "%.1f", resolvedAvgFps) else "--",
                 maxLabel = if (hasFps) "$resolvedMaxFps" else "--",
@@ -292,22 +359,22 @@ class SessionDetailViewModel(
             )
 
             val hasPower = powerRaw.isNotEmpty()
-            val powerAxisMax = if (hasPower) {
-                niceFourStepUpperBound(powerMax, minUpper = 4f, stepQuantum = 2f)
+            val (powerAxisMin, powerAxisMax) = if (hasPower) {
+                computeSignedPowerAxisBounds(powerMin, powerMax)
             } else {
-                null
+                0f to null
             }
+            val downsampledPower = downsampleMinMaxXY(powerX, powerRaw)
             val powerSeries = ChartSeriesData(
-                points = downsampleMinMax(powerRaw),
+                points = downsampledPower.values,
+                xFractions = downsampledPower.xFractions,
                 minLabel = TelemetryFormatters.formatPowerWatts(powerMin.takeIf { hasPower }),
                 avgLabel = TelemetryFormatters.formatPowerWatts(
                     summaryOverride?.avgPowerWatts
                         ?: if (hasPower) (powerSum / powerRaw.size).toFloat() else null,
                 ),
-                maxLabel = TelemetryFormatters.formatPowerWatts(
-                    summaryOverride?.peakPowerWatts ?: powerMax.takeIf { hasPower },
-                ),
-                minY = 0f,
+                maxLabel = TelemetryFormatters.formatPowerWatts(powerMax.takeIf { hasPower }),
+                minY = powerAxisMin,
                 maxY = powerAxisMax,
             )
 
@@ -320,8 +387,10 @@ class SessionDetailViewModel(
             } else {
                 null
             }
+            val downsampledTemp = downsampleMinMaxXY(tempX, tempDisplayRaw)
             val temperatureSeries = ChartSeriesData(
-                points = downsampleMinMax(tempDisplayRaw),
+                points = downsampledTemp.values,
+                xFractions = downsampledTemp.xFractions,
                 minLabel = TelemetryFormatters.formatTemperature(
                     summaryOverride?.minTempCelsius ?: tempCelsiusMin.takeIf { hasTemp },
                     temperatureUnit,
@@ -339,8 +408,10 @@ class SessionDetailViewModel(
             )
 
             val hasBattery = batteryRaw.isNotEmpty()
+            val downsampledBattery = downsampleMinMaxXY(batteryX, batteryRaw)
             val batterySeries = ChartSeriesData(
-                points = downsampleMinMax(batteryRaw),
+                points = downsampledBattery.values,
+                xFractions = downsampledBattery.xFractions,
                 minLabel = TelemetryFormatters.formatBatteryPercent(
                     if (hasBattery) batteryMin else null,
                 ),
@@ -433,6 +504,45 @@ class SessionDetailViewModel(
                 prev
             } else {
                 curr
+            }
+        }
+
+        internal fun computeSignedPowerAxisBounds(
+            minWatts: Float,
+            maxWatts: Float,
+        ): Pair<Float, Float> {
+            return when {
+                minWatts >= 0f -> {
+                    0f to niceFourStepUpperBound(maxWatts, minUpper = 4f, stepQuantum = 2f)
+                }
+                maxWatts <= 0f -> {
+                    -niceFourStepUpperBound(abs(minWatts), minUpper = 4f, stepQuantum = 2f) to 0f
+                }
+                else -> {
+                    // Mixed gaining & losing session: anchor 0 W on one of the 4 Y-axis gridlines.
+                    val paddedNeg = abs(minWatts) * 1.1f
+                    val paddedPos = maxWatts * 1.1f
+                    var step = ceil((paddedNeg + paddedPos).coerceAtLeast(4f) / 4f).coerceAtLeast(1f)
+                    if (step > 2f) {
+                        step = ceil(step / 2f) * 2f
+                    }
+                    var negSteps = ceil(paddedNeg / step).toInt().coerceAtLeast(1)
+                    var posSteps = ceil(paddedPos / step).toInt().coerceAtLeast(1)
+                    while (negSteps + posSteps > 4) {
+                        step += if (step >= 2f) 2f else 1f
+                        negSteps = ceil(paddedNeg / step).toInt().coerceAtLeast(1)
+                        posSteps = ceil(paddedPos / step).toInt().coerceAtLeast(1)
+                    }
+                    val remaining = 4 - (negSteps + posSteps)
+                    if (remaining > 0) {
+                        if (paddedPos >= paddedNeg) {
+                            posSteps += remaining
+                        } else {
+                            negSteps += remaining
+                        }
+                    }
+                    (-negSteps * step) to (posSteps * step)
+                }
             }
         }
 

@@ -5,8 +5,11 @@ import com.stride.monitor.domain.model.SessionSummary
 import com.stride.monitor.domain.model.TelemetrySample
 import com.stride.monitor.ui.components.DEFAULT_MAX_CHART_POINTS
 import com.stride.monitor.ui.components.downsampleMinMax
+import com.stride.monitor.ui.components.downsampleMinMaxXY
+import com.stride.monitor.ui.components.interpolateValueAtFraction
 import com.stride.monitor.ui.detail.SessionDetailViewModel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -80,5 +83,78 @@ class TelemetryChartDownsamplingTest {
         assertEquals("100%", content.batterySeries.maxLabel)
         assertEquals(2, content.appBreakdown.size)
         assertEquals("com.game.heavy", content.appBreakdown.first().appName)
+    }
+
+    @Test
+    fun downsampleMinMaxXY_preservesTimelinePositionsAndExtremes() {
+        val count = 1_000
+        val xs = List(count) { i -> (i.toFloat() / (count - 1)) * (i.toFloat() / (count - 1)) } // non-linear X
+        val ys = MutableList(count) { 60f }
+        ys[250] = 14f
+        ys[750] = 120f
+
+        val result = downsampleMinMaxXY(xs, ys, maxPoints = DEFAULT_MAX_CHART_POINTS)
+
+        assertEquals(result.xFractions.size, result.values.size)
+        assertTrue(result.values.size <= DEFAULT_MAX_CHART_POINTS)
+        assertEquals(0f, result.xFractions.first(), 0.0001f)
+        assertEquals(1f, result.xFractions.last(), 0.0001f)
+
+        val dropIndex = result.values.indexOf(14f)
+        val peakIndex = result.values.indexOf(120f)
+        assertTrue(dropIndex > 0)
+        assertTrue(peakIndex > dropIndex)
+        assertEquals(xs[250], result.xFractions[dropIndex], 0.0001f)
+        assertEquals(xs[750], result.xFractions[peakIndex], 0.0001f)
+
+        for (i in 1 until result.xFractions.size) {
+            assertTrue(result.xFractions[i] >= result.xFractions[i - 1])
+        }
+    }
+
+    @Test
+    fun buildContentState_preservesNullTailAndNonUniformTimestampsInXFractions() {
+        val startMs = 10_000L
+        // Non-uniform timestamps over 10s; powerWatts is only present in the first 4s (0.0..0.4).
+        val samples = listOf(
+            TelemetrySample(startMs + 0L, fps = 60, batteryPercent = 90, batteryTempCelsius = 35f, foregroundApp = "com.game", powerWatts = 4.0f),
+            TelemetrySample(startMs + 2_000L, fps = 58, batteryPercent = 90, batteryTempCelsius = 36f, foregroundApp = "com.game", powerWatts = 5.0f),
+            TelemetrySample(startMs + 4_000L, fps = 55, batteryPercent = 89, batteryTempCelsius = 37f, foregroundApp = "com.game", powerWatts = 6.0f),
+            TelemetrySample(startMs + 9_000L, fps = 30, batteryPercent = 88, batteryTempCelsius = 38f, foregroundApp = "com.other", powerWatts = null),
+            TelemetrySample(startMs + 10_000L, fps = 30, batteryPercent = 88, batteryTempCelsius = 38f, foregroundApp = "com.other", powerWatts = null),
+        )
+        val detail = RecordingSessionDetail(
+            summary = SessionSummary(
+                id = 9L,
+                startedAtMillis = startMs,
+                endedAtMillis = startMs + 10_000L,
+                sampleCount = samples.size,
+                avgFps = 46.6f,
+                minFps = 30,
+                maxFps = 60,
+                minTempCelsius = 35f,
+                maxTempCelsius = 38f,
+                startBatteryPercent = 90,
+                endBatteryPercent = 88,
+                primaryApp = "com.game",
+            ),
+            samples = samples,
+        )
+
+        val content = SessionDetailViewModel.buildContentState(detail)
+
+        assertEquals(listOf(0.0f, 0.2f, 0.4f, 0.9f, 1.0f), content.fpsSeries.xFractions)
+        assertEquals(listOf(0.0f, 0.2f, 0.4f), content.powerSeries.xFractions)
+        assertEquals(listOf(4.0f, 5.0f, 6.0f), content.powerSeries.points)
+
+        // Scrubbing inside power range interpolates accurately; scrubbing past 0.4 returns null.
+        assertEquals(
+            4.5f,
+            interpolateValueAtFraction(content.powerSeries.points, content.powerSeries.xFractions, 0.1f) ?: 0f,
+            0.001f,
+        )
+        assertNull(
+            interpolateValueAtFraction(content.powerSeries.points, content.powerSeries.xFractions, 0.8f),
+        )
     }
 }

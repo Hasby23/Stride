@@ -10,6 +10,8 @@ import androidx.room.Relation
 import com.stride.monitor.domain.model.RecordingSessionDetail
 import com.stride.monitor.domain.model.SessionSummary
 import com.stride.monitor.domain.model.TelemetrySample
+import com.stride.monitor.domain.model.sortedByTimestampIfNeeded
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -44,7 +46,7 @@ data class RecordingSessionEntity(
             onDelete = ForeignKey.CASCADE,
         ),
     ],
-    indices = [Index(value = ["sessionId"])],
+    indices = [Index(value = ["sessionId", "timestampMillis"])],
 )
 data class TelemetrySampleEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
@@ -98,10 +100,20 @@ fun TelemetrySampleEntity.toDomain(): TelemetrySample = TelemetrySample(
     powerWatts = powerWatts,
 )
 
-fun SessionWithSamplesEntity.toDomain(): RecordingSessionDetail = RecordingSessionDetail(
-    summary = session.toDomain(),
-    samples = samples.sortedBy { it.timestampMillis }.map { it.toDomain() },
-)
+fun SessionWithSamplesEntity.toDomain(): RecordingSessionDetail {
+    var alreadySorted = true
+    for (i in 1 until samples.size) {
+        if (samples[i].timestampMillis < samples[i - 1].timestampMillis) {
+            alreadySorted = false
+            break
+        }
+    }
+    val ordered = if (alreadySorted) samples else samples.sortedBy { it.timestampMillis }
+    return RecordingSessionDetail(
+        summary = session.toDomain(),
+        samples = ordered.map { it.toDomain() },
+    )
+}
 
 fun TelemetrySample.toEntity(sessionId: Long = 0L): TelemetrySampleEntity = TelemetrySampleEntity(
     sessionId = sessionId,
@@ -121,12 +133,12 @@ fun buildSessionSummaryEntity(
 ): RecordingSessionEntity? {
     if (samples.isEmpty()) return null
 
-    val ordered = samples.sortedBy { it.timestampMillis }
+    val ordered = samples.sortedByTimestampIfNeeded()
     val fpsValues = ordered.map { it.fps }
     val tempValues = ordered.mapNotNull { it.batteryTempCelsius }
     val batteryValues = ordered.mapNotNull { it.batteryPercent }
     val frameTimeValues = ordered.mapNotNull { it.frameTimeMs?.takeIf { ms -> ms > 0f } }
-    val powerValues = ordered.mapNotNull { it.powerWatts?.takeIf { w -> w.isFinite() && w >= 0f } }
+    val powerValues = ordered.mapNotNull { it.powerWatts?.takeIf { w -> w.isFinite() && abs(w) <= 200f } }
 
     val avgFps = fpsValues.average().toFloat()
     val onePercentLowFps = computeSessionOnePercentLowFps(ordered, avgFps)
@@ -136,7 +148,7 @@ fun buildSessionSummaryEntity(
         else -> null
     }
     val avgPowerWatts = if (powerValues.isNotEmpty()) powerValues.average().toFloat() else null
-    val peakPowerWatts = powerValues.maxOrNull()
+    val peakPowerWatts = powerValues.maxByOrNull { abs(it) }
 
     val nonBlankApps = ordered
         .map { it.foregroundApp.trim() }

@@ -4,6 +4,8 @@ import android.content.pm.PackageManager
 import com.stride.monitor.domain.model.ShizukuState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,6 +30,7 @@ class DefaultShizukuDataSource : ShizukuDataSource {
     private val _state = MutableStateFlow(ShizukuState())
     override val state: StateFlow<ShizukuState> = _state.asStateFlow()
 
+    @Volatile
     private var isListening = false
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
@@ -53,66 +56,62 @@ class DefaultShizukuDataSource : ShizukuDataSource {
         }
 
     override fun startListening() {
-        if (isListening) return
-        isListening = true
-        Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
-        Shizuku.addBinderDeadListener(binderDeadListener)
-        Shizuku.addRequestPermissionResultListener(permissionResultListener)
+        synchronized(this) {
+            if (isListening) return
+            isListening = true
+            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+            Shizuku.addBinderDeadListener(binderDeadListener)
+            Shizuku.addRequestPermissionResultListener(permissionResultListener)
+        }
 
-        if (Shizuku.pingBinder()) {
+        if (pingBinderSafely()) {
             _state.update { it.copy(isBinderAlive = true) }
             refreshPermission()
         }
     }
 
     override fun stopListening() {
-        if (!isListening) return
-        isListening = false
-        Shizuku.removeBinderReceivedListener(binderReceivedListener)
-        Shizuku.removeBinderDeadListener(binderDeadListener)
-        Shizuku.removeRequestPermissionResultListener(permissionResultListener)
+        synchronized(this) {
+            if (!isListening) return
+            isListening = false
+            Shizuku.removeBinderReceivedListener(binderReceivedListener)
+            Shizuku.removeBinderDeadListener(binderDeadListener)
+            Shizuku.removeRequestPermissionResultListener(permissionResultListener)
+        }
     }
 
-    override fun checkConnection(): Boolean {
-        val alive = try {
-            Shizuku.pingBinder()
-        } catch (_: Throwable) {
-            false
-        }
+    override fun checkConnection(): Boolean = refreshPermission()
+
+    override fun refreshPermission(): Boolean {
+        val alive = pingBinderSafely()
         if (!alive) {
             if (_state.value.isBinderAlive || _state.value.hasPermission) {
                 _state.update { it.copy(isBinderAlive = false, hasPermission = false) }
             }
             return false
         }
-        if (!_state.value.isBinderAlive) {
-            _state.update { it.copy(isBinderAlive = true, lastError = null) }
-            return refreshPermission()
-        }
-        return _state.value.hasPermission
-    }
-
-    override fun refreshPermission(): Boolean {
-        val alive = try {
-            Shizuku.pingBinder()
-        } catch (_: Throwable) {
-            false
-        }
-        if (!alive || Shizuku.isPreV11()) {
-            _state.update { it.copy(isBinderAlive = alive, hasPermission = false) }
+        val preV11 = runCatching { Shizuku.isPreV11() }.getOrDefault(false)
+        if (preV11) {
+            _state.update { it.copy(isBinderAlive = true, hasPermission = false) }
             return false
         }
         val granted = try {
             Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         }
-        _state.update { it.copy(isBinderAlive = true, hasPermission = granted) }
+        _state.update { current ->
+            current.copy(
+                isBinderAlive = true,
+                hasPermission = granted,
+                lastError = if (granted) null else current.lastError,
+            )
+        }
         return granted
     }
 
     override fun requestPermission() {
-        if (!Shizuku.pingBinder()) {
+        if (!pingBinderSafely()) {
             _state.update {
                 it.copy(
                     isBinderAlive = false,
@@ -122,17 +121,24 @@ class DefaultShizukuDataSource : ShizukuDataSource {
             }
             return
         }
-        if (Shizuku.isPreV11()) {
+        val preV11 = runCatching { Shizuku.isPreV11() }.getOrDefault(false)
+        if (preV11) {
             _state.update { it.copy(lastError = "Shizuku v11 or newer is required.") }
             return
         }
         try {
             Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             _state.update {
                 it.copy(lastError = e.localizedMessage ?: "Failed to request Shizuku permission.")
             }
         }
+    }
+
+    private fun pingBinderSafely(): Boolean = try {
+        Shizuku.pingBinder()
+    } catch (_: Throwable) {
+        false
     }
 
     @Suppress("DEPRECATION")
@@ -151,7 +157,7 @@ class DefaultShizukuDataSource : ShizukuDataSource {
                     abort = { remote.destroy() },
                 )
                 ensureActive()
-                val exitCode = remote.waitFor()
+                val exitCode = awaitProcessExit(remote)
 
                 if (exitCode == 0 || output.isNotBlank()) {
                     Result.success(output)
@@ -167,9 +173,27 @@ class DefaultShizukuDataSource : ShizukuDataSource {
             } catch (e: Exception) {
                 Result.failure(e)
             } finally {
-                runCatching { process?.destroy() }
+                try {
+                    process?.destroy()
+                } catch (_: Throwable) {
+                }
             }
         }
+
+    private suspend fun awaitProcessExit(process: ShizukuRemoteProcess): Int = coroutineScope {
+        val waitDeferred = async(Dispatchers.IO) {
+            process.waitFor()
+        }
+        try {
+            waitDeferred.await()
+        } catch (t: Throwable) {
+            try {
+                process.destroy()
+            } catch (_: Throwable) {
+            }
+            throw t
+        }
+    }
 
     companion object {
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1001

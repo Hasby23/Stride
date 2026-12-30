@@ -257,11 +257,44 @@ class IncrementalSessionRecorderTest {
         assertEquals("com.new", remaining.single().primaryApp)
         assertEquals(3, remaining.single().sampleCount)
     }
+
+    @Test
+    fun failedFinalization_clearsActiveSessionExclusionSoRecoverySucceeds() = runTest {
+        val repo = InMemorySessionRepository()
+        val errors = mutableListOf<String>()
+        val recorder = IncrementalSessionRecorder(
+            sessionRepository = repo,
+            persistenceScope = this,
+            batchSize = 2,
+            onError = { msg, _ -> errors.add(msg) },
+        )
+
+        recorder.startRecording(startedAtMillis = 1_000L)
+        recorder.recordSample(TelemetrySample(1_000L, 60, 90, 35f, "com.game.retry"))
+        recorder.recordSample(TelemetrySample(2_000L, 58, 90, 35.5f, "com.game.retry"))
+        advanceUntilIdle()
+
+        // Simulate transient DB error during finalization.
+        repo.failNextFinalize = true
+        recorder.stopRecording()!!.join()
+        assertEquals(1, errors.size)
+        assertEquals(1, repo.draftCount())
+        assertTrue(repo.observeSessions().first().isEmpty())
+
+        // Subsequent recovery in the same process must recover the unfinished draft.
+        recorder.recoverUnfinishedSessions().join()
+        assertEquals(0, repo.draftCount())
+        val recovered = repo.observeSessions().first()
+        assertEquals(1, recovered.size)
+        assertEquals("com.game.retry", recovered.single().primaryApp)
+        assertEquals(2, recovered.single().sampleCount)
+    }
 }
 
 private class InMemorySessionRepository(
     private val finalizeGate: CompletableDeferred<Unit>? = null,
 ) : SessionRepository {
+    var failNextFinalize: Boolean = false
     private data class StoredSession(
         val summary: SessionSummary,
         val samples: List<TelemetrySample>,
@@ -335,6 +368,10 @@ private class InMemorySessionRepository(
         trailingSamples: List<TelemetrySample>,
     ): Long? {
         finalizeGate?.await()
+        if (failNextFinalize) {
+            failNextFinalize = false
+            throw IllegalStateException("Simulated transient finalization failure")
+        }
         val existing = sessions.value.firstOrNull { it.summary.id == sessionId } ?: return null
         val allSamples = existing.samples + trailingSamples
         val entity = DefaultSessionRepository.buildSessionEntity(allSamples, sessionId = sessionId)

@@ -5,8 +5,6 @@ import com.stride.monitor.domain.model.TelemetryAlert
 import com.stride.monitor.domain.model.TelemetrySnapshot
 import com.stride.monitor.domain.model.TemperatureUnit
 import com.stride.monitor.domain.model.UserSettings
-import com.stride.monitor.service.AutoRecordCommand
-import com.stride.monitor.service.AutoRecordController
 import com.stride.monitor.service.TelemetryAlertEvaluator
 import com.stride.monitor.ui.components.TelemetryFormatters
 import org.junit.Assert.assertEquals
@@ -82,105 +80,17 @@ class SettingsAndAutomationTest {
     }
 
     @Test
-    fun autoRecordController_debouncesStartGracesTransientLeaveAndStopsOnExit() {
-        val controller = AutoRecordController(enterDebounceTicks = 2, exitGraceTicks = 3)
-        val settings = UserSettings(
-            autoRecordEnabled = true,
-            autoShowHudOnAutoRecord = true,
-            autoRecordPackages = setOf("com.game.watched"),
-        )
-
-        // First matching tick -> debounced
-        assertEquals(
-            AutoRecordCommand.None,
-            controller.evaluate("com.game.watched", settings, isCurrentlyRecording = false, isOverlayCurrentlyActive = false),
-        )
-
-        // Second matching tick -> starts auto session + HUD
-        assertEquals(
-            AutoRecordCommand.StartAutoSession("com.game.watched", showHud = true),
-            controller.evaluate("com.game.watched", settings, isCurrentlyRecording = false, isOverlayCurrentlyActive = false),
-        )
-        assertEquals("com.game.watched", controller.activeWatchedPackage)
-
-        // Brief 2-tick notification shade interruption -> does NOT stop
-        assertEquals(
-            AutoRecordCommand.None,
-            controller.evaluate("com.android.systemui", settings, isCurrentlyRecording = true, isOverlayCurrentlyActive = true),
-        )
-        assertEquals(
-            AutoRecordCommand.None,
-            controller.evaluate("com.android.systemui", settings, isCurrentlyRecording = true, isOverlayCurrentlyActive = true),
-        )
-        // Return to game -> resets grace counter
-        assertEquals(
-            AutoRecordCommand.None,
-            controller.evaluate("com.game.watched", settings, isCurrentlyRecording = true, isOverlayCurrentlyActive = true),
-        )
-
-        // Actually exit to launcher for 3 ticks -> stops recording and hides auto-shown HUD
-        assertEquals(
-            AutoRecordCommand.None,
-            controller.evaluate("com.android.launcher3", settings, isCurrentlyRecording = true, isOverlayCurrentlyActive = true),
-        )
-        assertEquals(
-            AutoRecordCommand.None,
-            controller.evaluate("com.android.launcher3", settings, isCurrentlyRecording = true, isOverlayCurrentlyActive = true),
-        )
-        assertEquals(
-            AutoRecordCommand.StopAutoSession(hideHud = true),
-            controller.evaluate("com.android.launcher3", settings, isCurrentlyRecording = true, isOverlayCurrentlyActive = true),
-        )
-        assertNull(controller.activeWatchedPackage)
-    }
-
-    @Test
-    fun autoRecordController_respectsManualStopSuppressionUntilAppExit() {
-        val controller = AutoRecordController(enterDebounceTicks = 2, exitGraceTicks = 2)
-        val settings = UserSettings(
-            autoRecordEnabled = true,
-            autoShowHudOnAutoRecord = false,
-            autoRecordPackages = setOf("com.game.watched"),
-        )
-
-        controller.evaluate("com.game.watched", settings, false, false)
-        assertTrue(
-            controller.evaluate("com.game.watched", settings, false, false) is AutoRecordCommand.StartAutoSession,
-        )
-
-        // User manually stops while still inside the game
-        controller.onManualRecordingStopped("com.game.watched")
-
-        // Must not immediately re-start while still in the same app
-        repeat(4) {
-            assertEquals(
-                AutoRecordCommand.None,
-                controller.evaluate("com.game.watched", settings, isCurrentlyRecording = false, isOverlayCurrentlyActive = false),
-            )
-        }
-
-        // Leave the game, then re-enter -> auto-record triggers again
-        controller.evaluate("com.android.launcher3", settings, false, false)
-        assertEquals(AutoRecordCommand.None, controller.evaluate("com.game.watched", settings, false, false))
-        assertTrue(
-            controller.evaluate("com.game.watched", settings, false, false) is AutoRecordCommand.StartAutoSession,
-        )
-    }
-
-    @Test
     fun settingsSanitize_andTemperatureFormatting_handleBoundsAndUnits() {
         val sanitized = SharedPrefsSettingsRepository.sanitize(
             UserSettings(
                 hudOpacity = 0.1f,
                 thermalAlertThresholdCelsius = 99f,
                 fpsDropThreshold = 5,
-                autoRecordPackages = setOf(" com.a ", "", "   "),
             ),
         )
         assertEquals(UserSettings.MIN_HUD_OPACITY, sanitized.hudOpacity, 0.001f)
         assertEquals(UserSettings.MAX_THERMAL_THRESHOLD_C, sanitized.thermalAlertThresholdCelsius, 0.001f)
         assertEquals(UserSettings.MIN_FPS_DROP_THRESHOLD, sanitized.fpsDropThreshold)
-        assertEquals(setOf("com.a"), sanitized.autoRecordPackages)
 
         assertEquals("37.0°C", TelemetryFormatters.formatTemperature(37.0f, TemperatureUnit.CELSIUS))
         assertEquals("98.6°F", TelemetryFormatters.formatTemperature(37.0f, TemperatureUnit.FAHRENHEIT))

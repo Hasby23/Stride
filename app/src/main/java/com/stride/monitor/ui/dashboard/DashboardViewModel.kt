@@ -65,12 +65,7 @@ class DashboardViewModel(
         installedAppsFlow,
         isLoadingAppsFlow,
     ) { bundle, settings, resources, installedApps, isLoadingApps ->
-        val startedAt = bundle.controls.recordingStartedAtMillis
-        val elapsed = if (bundle.controls.isRecording && startedAt != null) {
-            (bundle.telemetry.timestampMillis - startedAt).coerceAtLeast(0L)
-        } else {
-            0L
-        }
+        val elapsed = bundle.controls.recordingElapsedMillis(bundle.telemetry)
 
         DashboardUiState(
             hardwareInfo = hardwareInfo,
@@ -81,7 +76,6 @@ class DashboardViewModel(
             shizukuState = bundle.shizuku,
             activeAlert = bundle.activeAlert,
             samplingIntervalMillis = settings.samplingInterval.intervalMillis,
-            autoRecordArmedCount = if (settings.isAutoRecordArmed) settings.autoRecordPackages.size else 0,
             recordingElapsedMillis = elapsed,
             installedApps = installedApps,
             isLoadingApps = isLoadingApps,

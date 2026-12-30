@@ -51,9 +51,13 @@ object SurfaceFlingerParser {
     private const val MIN_TRAILING_TOLERANCE_NS = 50_000_000L
     private const val MIN_FRAME_DELTA_NS = 500_000L
     private const val MAX_ACTIVE_FRAME_DELTA_NS = 1_000_000_000L
+    private const val RING_BUFFER_WRAP_MIN_FRAMES = 64
     private const val LATENCY_VSYNC_SNAP_RATIO = 1.02
     private const val TIMESTATS_VSYNC_SNAP_RATIO = 1.06
 
+    private val displaySectionHeaderRegex = Regex(
+        """(?m)^\s*Display(?::\s*mDisplayId=| #)(\d+)\b""",
+    )
     private val currentFocusRegex = Regex(
         """mCurrentFocus=Window\{[0-9a-fA-F]+\s+\S+\s+([a-zA-Z0-9._]+)(?:/[^\s}]*)?\}""",
     )
@@ -61,10 +65,10 @@ object SurfaceFlingerParser {
         """mFocusedApp=ActivityRecord\{[0-9a-fA-F]+\s+\S+\s+([a-zA-Z0-9._]+)/""",
     )
     private val requestedLayerMetadataRegex = Regex(
-        """(?:\s+(?:parentId=\d+|relativeParentId=\d+|z=-?\d+|!handle))+$""",
+        """(?:\s+(?:parentId=-?\d+|relativeParentId=-?\d+|z=-?\d+|!handle))+$""",
     )
     private val trailingLayerIdRegex = Regex("""#(\d+)$""")
-    private val parentIdRegex = Regex("""\bparentId=(\d+)\b""")
+    private val parentIdRegex = Regex("""\bparentId=(-?\d+)\b""")
     private val displayRefreshRateRegex = Regex(
         """displayRefreshRate\s*=\s*([0-9]+(?:\.[0-9]+)?)""",
     )
@@ -112,7 +116,28 @@ object SurfaceFlingerParser {
     fun parseFocusedPackage(dumpsysWindowOutput: String): String? {
         if (dumpsysWindowOutput.isBlank()) return null
 
-        val focusMatch = currentFocusRegex.find(dumpsysWindowOutput)?.groupValues?.getOrNull(1)
+        val primaryDisplaySection = extractDefaultDisplaySection(dumpsysWindowOutput)
+        if (primaryDisplaySection != null) {
+            parseFocusedPackageFromSection(primaryDisplaySection)?.let { return it }
+        }
+
+        return parseFocusedPackageFromSection(dumpsysWindowOutput)
+    }
+
+    private fun extractDefaultDisplaySection(dumpsysWindowOutput: String): String? {
+        val headers = displaySectionHeaderRegex.findAll(dumpsysWindowOutput).toList()
+        if (headers.size < 2) return null
+
+        val defaultIndex = headers.indexOfFirst { it.groupValues.getOrNull(1) == "0" }
+        if (defaultIndex < 0) return null
+
+        val start = headers[defaultIndex].range.first
+        val end = headers.getOrNull(defaultIndex + 1)?.range?.first ?: dumpsysWindowOutput.length
+        return dumpsysWindowOutput.substring(start, end)
+    }
+
+    private fun parseFocusedPackageFromSection(section: String): String? {
+        val focusMatch = currentFocusRegex.find(section)?.groupValues?.getOrNull(1)
             ?.trim()
             ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
 
@@ -120,7 +145,7 @@ object SurfaceFlingerParser {
             return focusMatch
         }
 
-        val appMatch = focusedAppRegex.find(dumpsysWindowOutput)?.groupValues?.getOrNull(1)
+        val appMatch = focusedAppRegex.find(section)?.groupValues?.getOrNull(1)
             ?.trim()
             ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
 
@@ -129,6 +154,25 @@ object SurfaceFlingerParser {
         }
 
         return focusMatch?.takeIf { it.contains('.') }
+    }
+
+    internal fun matchesPackageToken(text: String, targetPackage: String): Boolean {
+        if (targetPackage.isEmpty() || text.length < targetPackage.length) return false
+        var startIndex = 0
+        while (startIndex <= text.length - targetPackage.length) {
+            val found = text.indexOf(targetPackage, startIndex = startIndex, ignoreCase = true)
+            if (found < 0) return false
+            val leftOk = found == 0 || !isPackageIdentifierChar(text[found - 1])
+            val afterIndex = found + targetPackage.length
+            val rightOk = afterIndex == text.length || !isPackageIdentifierChar(text[afterIndex])
+            if (leftOk && rightOk) return true
+            startIndex = found + 1
+        }
+        return false
+    }
+
+    private fun isPackageIdentifierChar(ch: Char): Boolean {
+        return ch.isLetterOrDigit() || ch == '.' || ch == '_'
     }
 
     private fun isSystemOverlayFocus(name: String): Boolean {
@@ -220,15 +264,54 @@ object SurfaceFlingerParser {
     ): List<String> {
         if (targetPackage.isBlank() || allNodes.isEmpty()) return emptyList()
 
+        val nodeById = HashMap<Long, SurfaceFlingerLayerNode>(allNodes.size)
+        for (node in allNodes) {
+            val id = node.id ?: continue
+            nodeById.putIfAbsent(id, node)
+        }
+
+        val detachedCache = HashMap<Long, Boolean>()
+        fun isDetached(node: SurfaceFlingerLayerNode): Boolean {
+            val startPid = node.parentId ?: return false
+            if (startPid <= 0L) return true
+
+            val path = ArrayList<Long>()
+            val visited = HashSet<Long>()
+            var current: SurfaceFlingerLayerNode? = node
+            var result = false
+
+            while (current != null) {
+                val pid = current.parentId ?: break
+                if (pid <= 0L) {
+                    result = true
+                    break
+                }
+                val cached = detachedCache[pid]
+                if (cached != null) {
+                    result = cached
+                    break
+                }
+                if (!visited.add(pid)) break
+                path.add(pid)
+                current = nodeById[pid]
+            }
+
+            for (i in path.indices) {
+                detachedCache[path[i]] = result
+            }
+            return result
+        }
+
         val directPackageNodes = allNodes.filter { node ->
-            node.parentId != 0L &&
-                node.name.contains(targetPackage, ignoreCase = true) &&
+            !isDetached(node) &&
+                matchesPackageToken(node.name, targetPackage) &&
                 excludedTreeTraversalTokens.none { token -> node.name.contains(token, ignoreCase = true) }
         }
         if (directPackageNodes.isEmpty()) return emptyList()
 
         val hasComponentScopedLayer = directPackageNodes.any { node ->
-            node.name.contains("$targetPackage/", ignoreCase = true)
+            matchesPackageToken(node.name, targetPackage) &&
+                node.name.contains("$targetPackage/", ignoreCase = true)
         }
         val seedNodes = if (hasComponentScopedLayer) {
             directPackageNodes.filter { node ->
@@ -415,9 +498,11 @@ object SurfaceFlingerParser {
             val pollDeltaNs = (nowPollMonoNs - previousState.lastPollMonoNs)
                 .coerceAtLeast(MIN_POLL_DELTA_NS)
 
-            if (timestamps.first() > previousState.lastPresentNs) {
-                // Ring buffer wrapped (>127 frames presented in the polling interval, e.g. 144Hz).
-                if (timestamps.size >= 2 && timestamps.last() > timestamps.first()) {
+            if (timestamps.first() > previousState.lastPresentNs &&
+                timestamps.size >= RING_BUFFER_WRAP_MIN_FRAMES
+            ) {
+                // True 127-frame ring buffer wraparound (>64 frames presented in the poll interval, e.g. 144Hz).
+                if (timestamps.last() > timestamps.first()) {
                     collectConsecutiveDeltas(timestamps, frameDeltasNs)
                     val spanNs = timestamps.last() - timestamps.first()
                     rawFps = (timestamps.size - 1) * NANOS_PER_SECOND / spanNs
@@ -428,11 +513,12 @@ object SurfaceFlingerParser {
                 }
             } else {
                 val newFrames = timestamps.filter { it > previousState.lastPresentNs }
+                val bufferResetOccurred = timestamps.first() > previousState.lastPresentNs
                 if (newFrames.isEmpty()) {
                     rawFps = 0.0
                     wasActive = false
                 } else if (newFrames.size >= 3) {
-                    if (previousState.wasActive) {
+                    if (previousState.wasActive && !bufferResetOccurred) {
                         val bridgeDelta = newFrames.first() - previousState.lastPresentNs
                         if (bridgeDelta in MIN_FRAME_DELTA_NS..MAX_ACTIVE_FRAME_DELTA_NS) {
                             frameDeltasNs.add(bridgeDelta)
@@ -476,14 +562,14 @@ object SurfaceFlingerParser {
                     }
                     wasActive = true
                 } else {
-                    if (previousState.wasActive) {
+                    if (previousState.wasActive && !bufferResetOccurred) {
                         val bridgeDelta = newFrames.first() - previousState.lastPresentNs
                         if (bridgeDelta in MIN_FRAME_DELTA_NS..MAX_ACTIVE_FRAME_DELTA_NS) {
                             frameDeltasNs.add(bridgeDelta)
                         }
                     }
                     collectConsecutiveDeltas(newFrames, frameDeltasNs)
-                    val spanNs = if (previousState.wasActive) {
+                    val spanNs = if (previousState.wasActive && !bufferResetOccurred) {
                         maxOf(pollDeltaNs, newFrames.last() - previousState.lastPresentNs)
                     } else {
                         pollDeltaNs
@@ -669,9 +755,8 @@ object SurfaceFlingerParser {
         if (targetLayerQuery.isBlank()) return null
 
         val matchingLayers = parseAllLayers(rawOutput).filter { layer ->
-            layer.layerName.contains(targetLayerQuery, ignoreCase = true) ||
-                layer.packageName.equals(targetLayerQuery, ignoreCase = true) ||
-                layer.packageName.contains(targetLayerQuery, ignoreCase = true)
+            matchesPackageToken(layer.layerName, targetLayerQuery) ||
+                layer.packageName.equals(targetLayerQuery, ignoreCase = true)
         }
         if (matchingLayers.isEmpty()) return null
 

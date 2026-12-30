@@ -17,6 +17,13 @@ enum class SamplingIntervalOption(val intervalMillis: Long, val label: String) {
     BATTERY_SAVER_2S(2_000L, "2s"),
 }
 
+enum class HistoryPageSizeOption(val count: Int, val label: String) {
+    FIVE(5, "5"),
+    TEN(10, "10"),
+    TWENTY(20, "20"),
+    FIFTY(50, "50"),
+}
+
 enum class HudSizeOption(val label: String, val fontScale: Float) {
     COMPACT("Compact", 0.90f),
     STANDARD("Standard", 1.0f),
@@ -27,6 +34,7 @@ data class UserSettings(
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val temperatureUnit: TemperatureUnit = TemperatureUnit.CELSIUS,
     val samplingInterval: SamplingIntervalOption = SamplingIntervalOption.NORMAL_1S,
+    val historyPageSize: HistoryPageSizeOption = HistoryPageSizeOption.TEN,
     val hudOpacity: Float = DEFAULT_HUD_OPACITY,
     val hudSize: HudSizeOption = HudSizeOption.STANDARD,
     val hudShowPower: Boolean = true,
@@ -36,13 +44,7 @@ data class UserSettings(
     val fpsDropAlertEnabled: Boolean = false,
     val fpsDropThreshold: Int = DEFAULT_FPS_DROP_THRESHOLD,
     val alertNotifyInShade: Boolean = true,
-    val autoRecordEnabled: Boolean = false,
-    val autoShowHudOnAutoRecord: Boolean = true,
-    val autoRecordPackages: Set<String> = emptySet(),
 ) {
-    val isAutoRecordArmed: Boolean
-        get() = autoRecordEnabled && autoRecordPackages.isNotEmpty()
-
     companion object {
         const val MIN_HUD_OPACITY = 0.45f
         const val MAX_HUD_OPACITY = 1.0f

@@ -2,8 +2,10 @@ package com.stride.monitor.ui.dashboard
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,11 +20,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ShowChart
-import androidx.compose.material.icons.rounded.AutoMode
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Bolt
@@ -89,12 +91,17 @@ import com.stride.monitor.domain.model.ShizukuStatus
 import com.stride.monitor.domain.model.SystemResources
 import com.stride.monitor.domain.model.TelemetryAlert
 import com.stride.monitor.domain.model.TelemetrySnapshot
+import com.stride.monitor.ui.components.AppIconBadge
+import com.stride.monitor.ui.components.ResolvedAppMeta
 import com.stride.monitor.ui.components.TelemetryFormatters
 import com.stride.monitor.ui.components.TelemetryLineChart
 import com.stride.monitor.ui.components.niceFpsAxisMax
+import com.stride.monitor.ui.components.rememberResolvedAppMetadata
+import com.stride.monitor.ui.components.resolveDisplayAppName
 import com.stride.monitor.ui.theme.StrideTheme
 import com.stride.monitor.ui.theme.LocalTelemetryColors
 import com.stride.monitor.ui.theme.LocalTemperatureUnit
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
@@ -106,6 +113,7 @@ fun DashboardRoute(
     onSelectPinnedApp: (String?) -> Unit,
     onRequestShizukuPermission: () -> Unit,
     modifier: Modifier = Modifier,
+    scrollState: ScrollState = rememberScrollState(),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     DashboardScreen(
@@ -116,6 +124,7 @@ fun DashboardRoute(
         onSelectPinnedApp = onSelectPinnedApp,
         onRefreshInstalledApps = viewModel::refreshInstalledApps,
         onRequestShizukuPermission = onRequestShizukuPermission,
+        scrollState = scrollState,
         modifier = modifier,
     )
 }
@@ -130,82 +139,95 @@ fun DashboardScreen(
     onToggleOverlayLock: () -> Unit = {},
     onSelectPinnedApp: (String?) -> Unit = {},
     onRefreshInstalledApps: () -> Unit = {},
+    scrollState: ScrollState = rememberScrollState(),
 ) {
     var showTargetAppPicker by remember { mutableStateOf(false) }
 
-    val pinnedDisplayName = remember(uiState.controlState.pinnedPackage, uiState.installedApps) {
+    val dashboardAppPackages = remember(
+        uiState.controlState.pinnedPackage,
+        uiState.telemetry.foregroundApp,
+    ) {
+        listOfNotNull(
+            uiState.controlState.pinnedPackage,
+            uiState.telemetry.foregroundApp,
+        )
+    }
+    val resolvedDashboardApps = rememberResolvedAppMetadata(dashboardAppPackages)
+    val pinnedMeta = uiState.controlState.pinnedPackage?.let { resolvedDashboardApps[it.trim()] }
+    val foregroundMeta = uiState.telemetry.foregroundApp?.let { resolvedDashboardApps[it.trim()] }
+
+    val pinnedDisplayName = remember(
+        uiState.controlState.pinnedPackage,
+        pinnedMeta,
+        uiState.installedApps,
+    ) {
         val pkg = uiState.controlState.pinnedPackage ?: return@remember null
-        uiState.installedApps.firstOrNull { it.packageName == pkg }?.appName
+        pinnedMeta?.displayName
+            ?.takeIf { it.isNotBlank() }
+            ?: uiState.installedApps.firstOrNull { it.packageName == pkg }?.appName
             ?: TelemetryFormatters.formatAppLabel(pkg)
     }
+    val foregroundDisplayName = uiState.telemetry.foregroundApp?.let { pkg ->
+        resolveDisplayAppName(pkg, foregroundMeta)
+    }
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         uiState.activeAlert?.let { alert ->
-            item(key = "active_alert", contentType = "active_alert") {
-                ActiveAlertBanner(alert = alert)
-            }
+            ActiveAlertBanner(alert = alert)
         }
 
-        item(key = "live_fps_hero", contentType = "live_fps_hero") {
-            LiveFpsHeroCard(
-                telemetry = uiState.telemetry,
-                recentFpsHistory = uiState.recentFpsHistory,
-                samplingIntervalMillis = uiState.samplingIntervalMillis,
-                controlState = uiState.controlState,
-                pinnedDisplayName = pinnedDisplayName,
-                autoRecordArmedCount = uiState.autoRecordArmedCount,
-                recordingElapsedMillis = uiState.recordingElapsedMillis,
-                onToggleOverlay = onToggleOverlay,
-                onToggleOverlayLock = onToggleOverlayLock,
-                onToggleRecording = onToggleRecording,
-            )
-        }
+        LiveFpsHeroCard(
+            telemetry = uiState.telemetry,
+            recentFpsHistory = uiState.recentFpsHistory,
+            samplingIntervalMillis = uiState.samplingIntervalMillis,
+            controlState = uiState.controlState,
+            pinnedDisplayName = pinnedDisplayName,
+            foregroundDisplayName = foregroundDisplayName,
+            recordingElapsedMillis = uiState.recordingElapsedMillis,
+            onToggleOverlay = onToggleOverlay,
+            onToggleOverlayLock = onToggleOverlayLock,
+            onToggleRecording = onToggleRecording,
+        )
 
         if (uiState.shizukuState.status == ShizukuStatus.READY || uiState.controlState.pinnedPackage != null) {
-            item(key = "target_app_strip", contentType = "target_app_strip") {
-                TargetAppStrip(
-                    pinnedPackage = uiState.controlState.pinnedPackage,
-                    pinnedDisplayName = pinnedDisplayName,
-                    isPinnedTargetOnScreen = uiState.telemetry.isPinnedTargetOnScreen,
-                    onOpenPicker = {
-                        if (uiState.installedApps.isEmpty()) {
-                            onRefreshInstalledApps()
-                        }
-                        showTargetAppPicker = true
-                    },
-                    onClearPinned = { onSelectPinnedApp(null) },
-                )
-            }
-        }
-
-        item(key = "low_power_row", contentType = "metric_row") {
-            OnePercentLowAndPowerRow(telemetry = uiState.telemetry)
-        }
-
-        item(key = "battery_thermal_row", contentType = "metric_row") {
-            BatteryAndThermalRow(telemetry = uiState.telemetry)
-        }
-
-        item(key = "shizuku_status", contentType = "shizuku_status") {
-            ShizukuStatusStrip(
-                shizukuState = uiState.shizukuState,
-                foregroundApp = uiState.telemetry.foregroundApp,
+            TargetAppStrip(
                 pinnedPackage = uiState.controlState.pinnedPackage,
+                pinnedDisplayName = pinnedDisplayName,
+                pinnedMeta = pinnedMeta,
                 isPinnedTargetOnScreen = uiState.telemetry.isPinnedTargetOnScreen,
-                onRequestPermission = onRequestShizukuPermission,
+                isLocalFallback = uiState.telemetry.fpsSource == FpsSource.CHOREOGRAPHER,
+                onOpenPicker = {
+                    if (uiState.installedApps.isEmpty()) {
+                        onRefreshInstalledApps()
+                    }
+                    showTargetAppPicker = true
+                },
+                onClearPinned = { onSelectPinnedApp(null) },
             )
         }
 
-        item(key = "system_resources", contentType = "system_resources") {
-            SystemResourcesCard(
-                hardwareInfo = uiState.hardwareInfo,
-                resources = uiState.systemResources,
-            )
-        }
+        PowerMetricCard(telemetry = uiState.telemetry)
+
+        BatteryAndThermalRow(telemetry = uiState.telemetry)
+
+        ShizukuStatusStrip(
+            shizukuState = uiState.shizukuState,
+            foregroundApp = foregroundDisplayName,
+            pinnedPackage = pinnedDisplayName,
+            isPinnedTargetOnScreen = uiState.telemetry.isPinnedTargetOnScreen,
+            onRequestPermission = onRequestShizukuPermission,
+        )
+
+        SystemResourcesCard(
+            hardwareInfo = uiState.hardwareInfo,
+            resources = uiState.systemResources,
+        )
     }
 
     if (showTargetAppPicker) {
@@ -289,19 +311,22 @@ private fun LiveFpsHeroCard(
     samplingIntervalMillis: Long,
     controlState: MonitoringControlState,
     pinnedDisplayName: String?,
-    autoRecordArmedCount: Int,
+    foregroundDisplayName: String?,
     recordingElapsedMillis: Long,
     onToggleOverlay: () -> Unit,
     onToggleOverlayLock: () -> Unit,
     onToggleRecording: () -> Unit,
 ) {
     val telemetryColors = LocalTelemetryColors.current
-    val fpsColor by animateColorAsState(
-        targetValue = when {
-            telemetry.fps >= 55 -> telemetryColors.good
-            telemetry.fps >= 30 -> telemetryColors.warning
-            else -> telemetryColors.critical
-        },
+    val targetFpsColor = when {
+        telemetry.fps >= 55 -> telemetryColors.good
+        telemetry.fps >= 30 -> telemetryColors.warning
+        else -> telemetryColors.critical
+    }
+    // Defer animated color reads to Draw phase via ColorProducer / lineColorProvider so
+    // color transitions never recompose the hero card or invalidate TelemetryLineChart's cache.
+    val fpsColorState = animateColorAsState(
+        targetValue = targetFpsColor,
         label = "fps_color",
     )
 
@@ -320,13 +345,13 @@ private fun LiveFpsHeroCard(
                 verticalAlignment = Alignment.Top,
             ) {
                 Row(verticalAlignment = Alignment.Bottom) {
-                    Text(
+                    BasicText(
                         text = "${telemetry.fps}",
                         style = MaterialTheme.typography.displayMedium.copy(
                             fontFeatureSettings = "tnum",
+                            fontWeight = FontWeight.Bold,
                         ),
-                        fontWeight = FontWeight.Bold,
-                        color = fpsColor,
+                        color = { fpsColorState.value },
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
@@ -406,30 +431,33 @@ private fun LiveFpsHeroCard(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         val isPinned = controlState.pinnedPackage != null
-                        val isOffScreen = isPinned && !telemetry.isPinnedTargetOnScreen
+                        val isLocalFallback = isPinned && telemetry.fpsSource == FpsSource.CHOREOGRAPHER
+                        val isOffScreen = isPinned && !isLocalFallback && !telemetry.isPinnedTargetOnScreen
                         if (isPinned) {
                             Icon(
                                 imageVector = Icons.Rounded.PushPin,
-                                contentDescription = if (isOffScreen) "Pinned app in background" else "Pinned app",
-                                tint = if (isOffScreen) telemetryColors.warning else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(13.dp),
-                            )
-                        } else if (autoRecordArmedCount > 0) {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoMode,
-                                contentDescription = "Auto-record armed",
-                                tint = MaterialTheme.colorScheme.primary,
+                                contentDescription = when {
+                                    isLocalFallback -> "Local frame monitor fallback"
+                                    isOffScreen -> "Pinned app in background"
+                                    else -> "Pinned app"
+                                },
+                                tint = if (isLocalFallback || isOffScreen) {
+                                    telemetryColors.warning
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
                                 modifier = Modifier.size(13.dp),
                             )
                         }
                         Text(
                             text = when {
+                                isLocalFallback -> "Local Frame Monitor"
                                 isOffScreen -> "In background"
                                 isPinned -> pinnedDisplayName ?: TelemetryFormatters.formatAppLabel(controlState.pinnedPackage)
-                                else -> TelemetryFormatters.formatAppLabel(telemetry.foregroundApp)
+                                else -> foregroundDisplayName ?: TelemetryFormatters.formatAppLabel(telemetry.foregroundApp)
                             },
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (isOffScreen) {
+                            color = if (isLocalFallback || isOffScreen) {
                                 telemetryColors.warning
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -461,7 +489,8 @@ private fun LiveFpsHeroCard(
             }
             TelemetryLineChart(
                 values = chartValues,
-                lineColor = fpsColor,
+                lineColor = targetFpsColor,
+                lineColorProvider = { fpsColorState.value },
                 height = 92.dp,
                 minY = 0f,
                 maxY = maxChartFps,
@@ -584,61 +613,83 @@ private fun LiveFpsHeroCard(
 }
 
 @Composable
-private fun OnePercentLowAndPowerRow(telemetry: TelemetrySnapshot) {
+private fun PowerMetricCard(telemetry: TelemetrySnapshot) {
     val telemetryColors = LocalTelemetryColors.current
-    val lowFps = telemetry.onePercentLowFps
-    val lowColor = when {
-        lowFps == null -> MaterialTheme.colorScheme.onSurfaceVariant
-        lowFps >= 50 || (telemetry.fps > 0 && lowFps >= (telemetry.fps * 0.85f).roundToInt()) -> telemetryColors.good
-        lowFps >= 30 -> telemetryColors.warning
-        else -> telemetryColors.critical
-    }
-    val lowSubtitle = when {
-        lowFps == null && telemetry.fps > 0 -> "Sampling..."
-        lowFps == null -> "Idle"
-        lowFps >= 50 || (telemetry.fps > 0 && lowFps >= (telemetry.fps * 0.85f).roundToInt()) -> "Smooth"
-        lowFps >= 30 -> "Minor dips"
-        else -> "Stutter"
-    }
-
+    val powerWatts = telemetry.powerWatts
+    val connectedToPower = telemetry.isCharging || telemetry.isPlugged
     val powerColor = when {
-        telemetry.powerWatts == null -> MaterialTheme.colorScheme.onSurfaceVariant
-        telemetry.isCharging -> telemetryColors.good
-        telemetry.powerWatts >= 6.5f -> telemetryColors.critical
-        telemetry.powerWatts >= 4.0f -> telemetryColors.warning
+        powerWatts == null -> MaterialTheme.colorScheme.onSurfaceVariant
+        powerWatts >= 0.05f -> telemetryColors.good
+        powerWatts <= -6.5f -> telemetryColors.critical
+        powerWatts <= -4.0f || (connectedToPower && powerWatts <= -0.05f) -> telemetryColors.warning
         else -> telemetryColors.power
     }
+    val powerStateLabel = when {
+        powerWatts == null -> "Unavailable"
+        powerWatts >= 0.05f -> "Gaining"
+        abs(powerWatts) < 0.05f -> "Balanced"
+        connectedToPower -> "Losing (plugged)"
+        else -> "Losing"
+    }
     val powerSubtitle = when {
-        telemetry.powerWatts == null -> "Unavailable"
+        powerWatts == null -> "Unavailable"
         telemetry.batteryCurrentMa != null -> {
-            val mode = if (telemetry.isCharging) "Charge" else "Draw"
-            "${TelemetryFormatters.formatCurrentMa(telemetry.batteryCurrentMa)} • $mode"
+            "${TelemetryFormatters.formatCurrentMa(telemetry.batteryCurrentMa)} • $powerStateLabel"
         }
-        telemetry.isCharging -> "Charging"
-        else -> "Discharging"
+        else -> powerStateLabel
     }
 
-    Row(
+    Card(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        shape = RoundedCornerShape(16.dp),
+        border = cardBorder(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        ),
     ) {
-        MetricTileCard(
-            title = "1% Low",
-            value = TelemetryFormatters.formatOnePercentLow(lowFps),
-            subtitle = lowSubtitle,
-            icon = Icons.AutoMirrored.Rounded.ShowChart,
-            accentColor = lowColor,
-            modifier = Modifier.weight(1f),
-        )
-
-        MetricTileCard(
-            title = "Power",
-            value = TelemetryFormatters.formatPowerWatts(telemetry.powerWatts, telemetry.isCharging),
-            subtitle = powerSubtitle,
-            icon = Icons.Rounded.Bolt,
-            accentColor = powerColor,
-            modifier = Modifier.weight(1f),
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(powerColor.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Bolt,
+                    contentDescription = null,
+                    tint = powerColor,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Power",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = powerSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = TelemetryFormatters.formatPowerWatts(powerWatts),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = powerColor,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -753,15 +804,18 @@ private fun MetricTileCard(
 private fun TargetAppStrip(
     pinnedPackage: String?,
     pinnedDisplayName: String?,
+    pinnedMeta: ResolvedAppMeta?,
     isPinnedTargetOnScreen: Boolean,
+    isLocalFallback: Boolean,
     onOpenPicker: () -> Unit,
     onClearPinned: () -> Unit,
 ) {
     val telemetryColors = LocalTelemetryColors.current
     val isPinned = pinnedPackage != null
-    val isOffScreen = isPinned && !isPinnedTargetOnScreen
+    val isFallback = isPinned && isLocalFallback
+    val isOffScreen = isPinned && !isFallback && !isPinnedTargetOnScreen
     val iconTint = when {
-        isOffScreen -> telemetryColors.warning
+        isFallback || isOffScreen -> telemetryColors.warning
         isPinned -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -789,16 +843,28 @@ private fun TargetAppStrip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.PushPin,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(18.dp),
-            )
+            if (isPinned) {
+                AppIconBadge(
+                    appIdentifier = pinnedPackage,
+                    resolvedMeta = pinnedMeta,
+                    warningColor = telemetryColors.warning,
+                    size = 28.dp,
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.PushPin,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = if (isPinned) {
-                        "Target: ${pinnedDisplayName ?: TelemetryFormatters.formatAppLabel(pinnedPackage)}"
+                        val label = pinnedMeta?.displayName
+                            ?: pinnedDisplayName
+                            ?: resolveDisplayAppName(pinnedPackage, null)
+                        "Target: $label"
                     } else {
                         "Target: Auto (Focused app)"
                     },
@@ -809,12 +875,13 @@ private fun TargetAppStrip(
                 )
                 Text(
                     text = when {
+                        isFallback -> "Shizuku offline • Using Local Frame Monitor"
                         isOffScreen -> "In background • Recording 0 FPS"
                         isPinned -> "Locked • Ignores floating windows & notifications"
                         else -> "Tap to lock recording onto a specific app"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (isOffScreen) {
+                    color = if (isFallback || isOffScreen) {
                         telemetryColors.warning
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -874,6 +941,10 @@ private fun TargetAppPickerBottomSheet(
                 .thenBy { it.appName.lowercase() },
         )
     }
+
+    val telemetryColors = LocalTelemetryColors.current
+    val appPackages = remember(filteredApps) { filteredApps.map { it.packageName } }
+    val resolvedAppMeta = rememberResolvedAppMetadata(appPackages)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1006,6 +1077,12 @@ private fun TargetAppPickerBottomSheet(
                                     selected = isSelected,
                                     onClick = { onSelectPackage(app.packageName) },
                                 )
+                                AppIconBadge(
+                                    appIdentifier = app.packageName,
+                                    resolvedMeta = resolvedAppMeta[app.packageName.trim()],
+                                    warningColor = telemetryColors.warning,
+                                    size = 32.dp,
+                                )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = app.appName,
@@ -1060,7 +1137,7 @@ private fun ShizukuStatusStrip(
         )
         ShizukuStatus.NOT_RUNNING -> Quadruple(
             "Local Mode",
-            "Start Shizuku for system-wide FPS & auto-record.",
+            "Start Shizuku for system-wide FPS & target app lock.",
             MaterialTheme.colorScheme.onSurfaceVariant,
             Icons.Rounded.WarningAmber,
         )
@@ -1257,8 +1334,8 @@ private val PreviewDashboardState = DashboardUiState(
         displayRefreshRateHz = 120f,
         batteryPercent = 82,
         batteryTempCelsius = 35.8f,
-        powerWatts = 4.25f,
-        batteryCurrentMa = 1090,
+        powerWatts = -4.25f,
+        batteryCurrentMa = -1090,
         isCharging = false,
         foregroundApp = "com.miHoYo.GenshinImpact",
         fpsSource = FpsSource.ISURFACE_COMPOSER,
@@ -1270,7 +1347,6 @@ private val PreviewDashboardState = DashboardUiState(
         recordingStartedAtMillis = 1L,
     ),
     shizukuState = ShizukuState(isBinderAlive = true, hasPermission = true),
-    autoRecordArmedCount = 2,
     recordingElapsedMillis = 125_000L,
 )
 
